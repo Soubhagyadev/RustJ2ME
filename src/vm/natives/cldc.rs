@@ -1728,6 +1728,42 @@ fn dispatch_dis(
             }
             Ok(Some(Value::Int(skipped)))
         }
+        "skip" => {
+            let n = args[1].as_long()?.max(0) as usize;
+            let mut skipped = 0i64;
+            for _ in 0..n {
+                if stream_read_byte(vm, this)? < 0 {
+                    break;
+                }
+                skipped += 1;
+            }
+            Ok(Some(Value::Long(skipped)))
+        }
+        "mark" => {
+            let inner = match vm.heap.get_obj(this).map(|o| &o.native) {
+                Some(NativeData::DataInputStream { inner }) => *inner,
+                _ => return Ok(None),
+            };
+            if let Some(o) = vm.heap.get_obj_mut(inner) {
+                if let NativeData::ByteArrayInputStream { pos, mark, .. } = &mut o.native {
+                    *mark = *pos;
+                }
+            }
+            Ok(None)
+        }
+        "reset" => {
+            let inner = match vm.heap.get_obj(this).map(|o| &o.native) {
+                Some(NativeData::DataInputStream { inner }) => *inner,
+                _ => return Ok(None),
+            };
+            if let Some(o) = vm.heap.get_obj_mut(inner) {
+                if let NativeData::ByteArrayInputStream { pos, mark, .. } = &mut o.native {
+                    *pos = *mark;
+                }
+            }
+            Ok(None)
+        }
+        "markSupported" => Ok(Some(Value::Int(1))),
         "available" => {
             let inner = match vm.heap.get_obj(this).map(|o| &o.native) {
                 Some(NativeData::DataInputStream { inner }) => *inner,

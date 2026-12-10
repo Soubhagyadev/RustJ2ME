@@ -427,3 +427,91 @@ fn test_jsr75_file_connection_and_vendor_apis() {
 
     let _ = std::fs::remove_dir_all(&vm.fs_root);
 }
+
+#[test]
+fn test_datainputstream_skip_and_string_get_class() {
+    use j2me_rust::vm::heap::{ArrayData, NativeData};
+    use j2me_rust::vm::value::Value;
+
+    let pkg = JarPackage::from_file(example_jar("menuapp.jar")).expect("load menuapp.jar");
+    let mut vm = Vm::new(
+        pkg,
+        EmulatorConfig {
+            screen_width: 240,
+            screen_height: 320,
+            rms_in_memory: true,
+            trace_natives: false,
+            enable_audio: false,
+        },
+    )
+    .expect("create vm");
+
+    // 1. Verify String.getClass() returns java/lang/Class for java/lang/String
+    let sref = vm.heap.alloc_string("hello");
+    let cls_obj = vm
+        .invoke_method_sync(
+            "java/lang/String",
+            "getClass",
+            "()Ljava/lang/Class;",
+            vec![Value::Ref(Some(sref))],
+        )
+        .expect("String.getClass")
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .expect("non-null Class object");
+    match &vm.heap.get_obj(cls_obj).unwrap().native {
+        NativeData::ClassObject(name) => assert_eq!(name, "java/lang/String"),
+        other => panic!("Expected ClassObject, got {other:?}"),
+    }
+
+    // 2. Verify DataInputStream.skip(long) advances the underlying stream
+    let arr = vm.heap.alloc_array(
+        "[B".into(),
+        ArrayData::Byte(vec![10, 20, 30, 40, 50, 60]),
+    );
+    let bais = vm
+        .instantiate_object("java/io/ByteArrayInputStream")
+        .unwrap();
+    vm.invoke_method_sync(
+        "java/io/ByteArrayInputStream",
+        "<init>",
+        "([B)V",
+        vec![Value::Ref(Some(bais)), Value::Ref(Some(arr))],
+    )
+    .unwrap();
+    let dis = vm.instantiate_object("java/io/DataInputStream").unwrap();
+    vm.invoke_method_sync(
+        "java/io/DataInputStream",
+        "<init>",
+        "(Ljava/io/InputStream;)V",
+        vec![Value::Ref(Some(dis)), Value::Ref(Some(bais))],
+    )
+    .unwrap();
+
+    let skipped = vm
+        .invoke_method_sync(
+            "java/io/DataInputStream",
+            "skip",
+            "(J)J",
+            vec![Value::Ref(Some(dis)), Value::Long(3)],
+        )
+        .unwrap()
+        .unwrap()
+        .as_long()
+        .unwrap();
+    assert_eq!(skipped, 3);
+
+    let next_byte = vm
+        .invoke_method_sync(
+            "java/io/DataInputStream",
+            "readByte",
+            "()B",
+            vec![Value::Ref(Some(dis))],
+        )
+        .unwrap()
+        .unwrap()
+        .as_int()
+        .unwrap();
+    assert_eq!(next_byte, 40);
+}

@@ -22,10 +22,12 @@ fn reg(vm: &mut Vm, name: &str, sup: Option<&str>, ifaces: &[&str], is_interface
     );
 }
 
-fn reg_const(vm: &mut Vm, cls: &str, field: &str, val: Value) {
-    vm.static_fields.insert((cls.to_string(), field.to_string()), val);
+fn reg_const(vm: &mut Vm, cls: &str, field: &str, desc: &str, val: Value) {
+    vm.static_fields
+        .insert((cls.to_string(), field.to_string(), desc.to_string()), val);
     if let Some(LoadedClass::Builtin(bc)) = vm.classes.get_mut(cls) {
-        bc.static_defaults.insert(field.to_string(), val);
+        bc.static_defaults
+            .insert((field.to_string(), desc.to_string()), val);
     }
 }
 
@@ -249,7 +251,13 @@ pub fn register_builtins(vm: &mut Vm) {
             priority: 0,
         },
     );
-    reg_const(vm, "javax/microedition/lcdui/List", "SELECT_COMMAND", Value::Ref(Some(select_cmd)));
+    reg_const(
+        vm,
+        "javax/microedition/lcdui/List",
+        "SELECT_COMMAND",
+        "Ljavax/microedition/lcdui/Command;",
+        Value::Ref(Some(select_cmd)),
+    );
 
     for (name, id) in [
         ("INFO", 1),
@@ -265,7 +273,13 @@ pub fn register_builtins(vm: &mut Vm) {
         if let Some(o) = vm.heap.get_obj_mut(r) {
             o.fields.insert("type".into(), Value::Int(id));
         }
-        reg_const(vm, "javax/microedition/lcdui/AlertType", name, Value::Ref(Some(r)));
+        reg_const(
+            vm,
+            "javax/microedition/lcdui/AlertType",
+            name,
+            "Ljavax/microedition/lcdui/AlertType;",
+            Value::Ref(Some(r)),
+        );
     }
 
     let bool_true = vm
@@ -276,7 +290,13 @@ pub fn register_builtins(vm: &mut Vm) {
         .unwrap()
         .fields
         .insert("value".into(), Value::Int(1));
-    reg_const(vm, "java/lang/Boolean", "TRUE", Value::Ref(Some(bool_true)));
+    reg_const(
+        vm,
+        "java/lang/Boolean",
+        "TRUE",
+        "Ljava/lang/Boolean;",
+        Value::Ref(Some(bool_true)),
+    );
 
     let bool_false = vm
         .heap
@@ -286,16 +306,22 @@ pub fn register_builtins(vm: &mut Vm) {
         .unwrap()
         .fields
         .insert("value".into(), Value::Int(0));
-    reg_const(vm, "java/lang/Boolean", "FALSE", Value::Ref(Some(bool_false)));
-    reg_const(vm, "java/lang/Math", "PI", Value::Double(std::f64::consts::PI));
-    reg_const(vm, "java/lang/Math", "E", Value::Double(std::f64::consts::E));
-    reg_const(vm, "java/lang/Integer", "MAX_VALUE", Value::Int(i32::MAX));
-    reg_const(vm, "java/lang/Integer", "MIN_VALUE", Value::Int(i32::MIN));
-    reg_const(vm, "java/lang/Long", "MAX_VALUE", Value::Long(i64::MAX));
-    reg_const(vm, "java/lang/Long", "MIN_VALUE", Value::Long(i64::MIN));
-    reg_const(vm, "java/lang/Thread", "MIN_PRIORITY", Value::Int(1));
-    reg_const(vm, "java/lang/Thread", "NORM_PRIORITY", Value::Int(5));
-    reg_const(vm, "java/lang/Thread", "MAX_PRIORITY", Value::Int(10));
+    reg_const(
+        vm,
+        "java/lang/Boolean",
+        "FALSE",
+        "Ljava/lang/Boolean;",
+        Value::Ref(Some(bool_false)),
+    );
+    reg_const(vm, "java/lang/Math", "PI", "D", Value::Double(std::f64::consts::PI));
+    reg_const(vm, "java/lang/Math", "E", "D", Value::Double(std::f64::consts::E));
+    reg_const(vm, "java/lang/Integer", "MAX_VALUE", "I", Value::Int(i32::MAX));
+    reg_const(vm, "java/lang/Integer", "MIN_VALUE", "I", Value::Int(i32::MIN));
+    reg_const(vm, "java/lang/Long", "MAX_VALUE", "J", Value::Long(i64::MAX));
+    reg_const(vm, "java/lang/Long", "MIN_VALUE", "J", Value::Long(i64::MIN));
+    reg_const(vm, "java/lang/Thread", "MIN_PRIORITY", "I", Value::Int(1));
+    reg_const(vm, "java/lang/Thread", "NORM_PRIORITY", "I", Value::Int(5));
+    reg_const(vm, "java/lang/Thread", "MAX_PRIORITY", "I", Value::Int(10));
 }
 
 pub fn has_native_method(class_name: &str, method_name: &str, _desc: &str) -> bool {
@@ -328,6 +354,10 @@ pub fn dispatch(
 ) -> Result<Option<Value>, String> {
     if vm.config.trace_natives {
         eprintln!("[native] {class_name}.{method_name}{descriptor}");
+    }
+    // Final methods on java/lang/Object inherited by every builtin class & array
+    if matches!(method_name, "getClass" | "wait" | "notify" | "notifyAll") {
+        return cldc::dispatch(vm, "java/lang/Object", method_name, descriptor, args);
     }
     if class_name.starts_with("java/") {
         cldc::dispatch(vm, class_name, method_name, descriptor, args)

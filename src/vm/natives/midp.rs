@@ -1206,7 +1206,11 @@ fn dispatch_list(
             }
             let sel_cmd = vm
                 .static_fields
-                .get(&("javax/microedition/lcdui/List".into(), "SELECT_COMMAND".into()))
+                .get(&(
+                    "javax/microedition/lcdui/List".into(),
+                    "SELECT_COMMAND".into(),
+                    "Ljavax/microedition/lcdui/Command;".into(),
+                ))
                 .and_then(|v| v.as_ref().ok().flatten());
             if let Some(o) = vm.heap.get_obj_mut(this) {
                 if let NativeData::Displayable(d) = &mut o.native {

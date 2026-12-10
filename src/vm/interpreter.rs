@@ -902,10 +902,10 @@ pub fn step_one(vm: &mut Vm, tid: usize) -> Result<StepOutcome, String> {
             let idx = read_u16(1);
             let (cls, name, desc) = cf.cp_member_ref(idx)?;
             vm.ensure_class_initialized(&cls)?;
-            let owner = vm.resolve_static_field_owner(&cls, &name);
+            let owner = vm.resolve_static_field_owner(&cls, &name, &desc);
             let val = vm
                 .static_fields
-                .get(&(owner, name))
+                .get(&(owner, name, desc.clone()))
                 .copied()
                 .unwrap_or_else(|| Value::default_for_descriptor(&desc));
             push!(val);
@@ -914,17 +914,17 @@ pub fn step_one(vm: &mut Vm, tid: usize) -> Result<StepOutcome, String> {
         0xB3 => {
             // putstatic
             let idx = read_u16(1);
-            let (cls, name, _desc) = cf.cp_member_ref(idx)?;
+            let (cls, name, desc) = cf.cp_member_ref(idx)?;
             let val = pop!();
             vm.ensure_class_initialized(&cls)?;
-            let owner = vm.resolve_static_field_owner(&cls, &name);
-            vm.static_fields.insert((owner, name), val);
+            let owner = vm.resolve_static_field_owner(&cls, &name, &desc);
+            vm.static_fields.insert((owner, name, desc), val);
             advance!(3);
         }
         0xB4 => {
             // getfield
             let idx = read_u16(1);
-            let (_cls, name, desc) = cf.cp_member_ref(idx)?;
+            let (cls, name, desc) = cf.cp_member_ref(idx)?;
             let obj_ref = match pop!().as_ref()? {
                 Some(r) => r,
                 None => throw_exc!(
@@ -932,10 +932,11 @@ pub fn step_one(vm: &mut Vm, tid: usize) -> Result<StepOutcome, String> {
                     &format!("getfield {name} on null")
                 ),
             };
+            let key = vm.resolve_instance_field_key(&cls, &name, &desc);
             let val = vm
                 .heap
                 .get_obj(obj_ref)
-                .and_then(|o| o.fields.get(&name).copied())
+                .and_then(|o| o.fields.get(&key).copied())
                 .unwrap_or_else(|| Value::default_for_descriptor(&desc));
             push!(val);
             advance!(3);
@@ -943,7 +944,7 @@ pub fn step_one(vm: &mut Vm, tid: usize) -> Result<StepOutcome, String> {
         0xB5 => {
             // putfield
             let idx = read_u16(1);
-            let (_cls, name, _desc) = cf.cp_member_ref(idx)?;
+            let (cls, name, desc) = cf.cp_member_ref(idx)?;
             let val = pop!();
             let obj_ref = match pop!().as_ref()? {
                 Some(r) => r,
@@ -952,8 +953,9 @@ pub fn step_one(vm: &mut Vm, tid: usize) -> Result<StepOutcome, String> {
                     &format!("putfield {name} on null")
                 ),
             };
+            let key = vm.resolve_instance_field_key(&cls, &name, &desc);
             if let Some(o) = vm.heap.get_obj_mut(obj_ref) {
-                o.fields.insert(name, val);
+                o.fields.insert(key, val);
             }
             advance!(3);
         }

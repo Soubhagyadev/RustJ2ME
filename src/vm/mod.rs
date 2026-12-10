@@ -24,7 +24,7 @@ pub struct BuiltinClass {
     pub super_class: Option<String>,
     pub interfaces: Vec<String>,
     pub is_interface: bool,
-    pub static_defaults: HashMap<String, Value>,
+    pub static_defaults: HashMap<(String, String), Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +144,7 @@ pub struct Vm {
     pub classes: HashMap<String, LoadedClass>,
     pub initialized_classes: HashSet<String>,
     pub initializing_classes: HashSet<String>,
-    pub static_fields: HashMap<(String, String), Value>,
+    pub static_fields: HashMap<(String, String, String), Value>,
     pub class_objects: HashMap<String, ObjRef>,
     pub threads: Vec<GreenThread>,
     pub current_thread: usize,
@@ -241,11 +241,19 @@ impl Vm {
             NativeData::PrintStream { is_err: true },
         );
         vm.static_fields.insert(
-            ("java/lang/System".into(), "out".into()),
+            (
+                "java/lang/System".into(),
+                "out".into(),
+                "Ljava/io/PrintStream;".into(),
+            ),
             Value::Ref(Some(out_ref)),
         );
         vm.static_fields.insert(
-            ("java/lang/System".into(), "err".into()),
+            (
+                "java/lang/System".into(),
+                "err".into(),
+                "Ljava/io/PrintStream;".into(),
+            ),
             Value::Ref(Some(err_ref)),
         );
 
@@ -333,9 +341,9 @@ impl Vm {
 
         match loaded {
             LoadedClass::Builtin(bc) => {
-                for (fname, val) in bc.static_defaults {
+                for ((fname, fdesc), val) in bc.static_defaults {
                     self.static_fields
-                        .entry((clean.clone(), fname))
+                        .entry((clean.clone(), fname, fdesc))
                         .or_insert(val);
                 }
             }
@@ -353,7 +361,8 @@ impl Vm {
                             }
                             None => Value::default_for_descriptor(&f.descriptor),
                         };
-                        self.static_fields.insert((clean.clone(), f.name.clone()), val);
+                        self.static_fields
+                            .insert((clean.clone(), f.name.clone(), f.descriptor.clone()), val);
                     }
                 }
                 // Run <clinit>()V if present
@@ -403,8 +412,9 @@ impl Vm {
                 if let LoadedClass::Java(cf) = loaded {
                     for f in &cf.fields {
                         if (f.access_flags & ACC_STATIC) == 0 {
+                            let key = format!("{}.{}:{}", cf.this_class, f.name, f.descriptor);
                             obj.fields
-                                .entry(f.name.clone())
+                                .entry(key)
                                 .or_insert_with(|| Value::default_for_descriptor(&f.descriptor));
                         }
                     }
@@ -661,17 +671,28 @@ impl Vm {
         })
     }
 
-    pub fn resolve_static_field_owner(&mut self, class_name: &str, field_name: &str) -> String {
+    pub fn resolve_static_field_owner(
+        &mut self,
+        class_name: &str,
+        field_name: &str,
+        desc: &str,
+    ) -> String {
         let mut cur = Some(class_name.to_string());
         while let Some(c) = cur {
-            if self.static_fields.contains_key(&(c.clone(), field_name.to_string())) {
+            if self
+                .static_fields
+                .contains_key(&(c.clone(), field_name.to_string(), desc.to_string()))
+            {
                 return c;
             }
             if let Ok(loaded) = self.load_class(&c) {
-                // Also check interfaces for static final constants
                 for iface in loaded.interfaces().to_vec() {
                     let _ = self.ensure_class_initialized(&iface);
-                    if self.static_fields.contains_key(&(iface.clone(), field_name.to_string())) {
+                    if self.static_fields.contains_key(&(
+                        iface.clone(),
+                        field_name.to_string(),
+                        desc.to_string(),
+                    )) {
                         return iface;
                     }
                 }
@@ -681,6 +702,32 @@ impl Vm {
             }
         }
         class_name.to_string()
+    }
+
+    pub fn resolve_instance_field_key(
+        &mut self,
+        start_class: &str,
+        field_name: &str,
+        desc: &str,
+    ) -> String {
+        let mut cur = Some(start_class.to_string());
+        while let Some(c) = cur {
+            if let Ok(loaded) = self.load_class(&c) {
+                if let LoadedClass::Java(cf) = &loaded {
+                    if cf.fields.iter().any(|f| {
+                        (f.access_flags & ACC_STATIC) == 0
+                            && f.name == field_name
+                            && f.descriptor == desc
+                    }) {
+                        return format!("{c}.{field_name}:{desc}");
+                    }
+                }
+                cur = loaded.super_class().map(|s| s.to_string());
+            } else {
+                break;
+            }
+        }
+        format!("{start_class}.{field_name}:{desc}")
     }
 
     pub fn start_midlet(&mut self, midlet_class_override: Option<&str>) -> Result<(), String> {
