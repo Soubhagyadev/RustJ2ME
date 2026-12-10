@@ -1374,6 +1374,8 @@ dependencies = [
  "eframe",
  "image",
  "rfd",
+ "tokio",
+ "winit",
  "zip",
 ]
 

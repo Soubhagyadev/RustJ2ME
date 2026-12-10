@@ -262,9 +262,12 @@ impl RmsManager {
 
     pub fn default_suite_dir(suite_name: &str) -> PathBuf {
         let base = std::env::var_os("XDG_DATA_HOME")
+            .or_else(|| std::env::var_os("APPDATA"))
             .map(PathBuf::from)
             .or_else(|| {
-                std::env::var_os("HOME").map(|h| Path::new(&h).join(".local").join("share"))
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| Path::new(&h).join(".local").join("share"))
             })
             .unwrap_or_else(|| PathBuf::from("."));
         let safe: String = suite_name

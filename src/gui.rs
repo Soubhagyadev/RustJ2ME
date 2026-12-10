@@ -31,17 +31,36 @@ pub struct GuiLaunchOptions {
 }
 
 pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), String> {
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("j2me-rust — J2ME Phone Emulator")
+            .with_title("RustJ2ME — J2ME Phone Emulator")
             .with_inner_size([1060.0, 820.0])
             .with_min_inner_size([720.0, 620.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
 
+    // winit 0.30 implements OS drag-and-drop (DroppedFile/HoveredFile) on Windows, macOS,
+    // and Linux X11/XWayland, but not yet on native Wayland. Prefer X11/XWayland on Linux
+    // whenever DISPLAY is present so drag-and-drop works out of the box (unless opted out).
+    #[cfg(target_os = "linux")]
+    {
+        let has_x11 = std::env::var("DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let force_wayland = std::env::var("RUSTJ2ME_WAYLAND")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if has_x11 && !force_wayland {
+            native_options.event_loop_builder = Some(Box::new(|builder| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                builder.with_x11();
+            }));
+        }
+    }
+
     eframe::run_native(
-        "j2me-rust",
+        "RustJ2ME",
         native_options,
         Box::new(move |_cc| Ok(Box::new(EmulatorApp::new(opts)))),
     )
@@ -163,42 +182,53 @@ impl EmulatorApp {
         self.library.sort_by(|a, b| a.title.cmp(&b.title));
     }
 
+    fn launch_jar_bytes(&mut self, name: String, bytes: &[u8]) {
+        match JarPackage::from_bytes(bytes) {
+            Ok(pkg) => self.start_loaded_package(pkg, None),
+            Err(e) => {
+                self.status_msg = format!("Failed to load {name}: {e}");
+            }
+        }
+    }
+
     fn launch_jar(&mut self, path: PathBuf) {
         match JarPackage::from_file(&path) {
-            Ok(pkg) => {
-                let name = pkg.suite_name();
-                let cfg = EmulatorConfig {
-                    screen_width: self.screen_w,
-                    screen_height: self.screen_h,
-                    rms_in_memory: false,
-                    trace_natives: self.trace_natives,
-                    enable_audio: true,
-                };
-                match Vm::new(pkg, cfg) {
-                    Ok(mut vm) => {
-                        vm.audio.set_muted(self.muted);
-                        vm.audio.set_master_volume(self.volume);
-                        match vm.start_midlet(self.midlet_override.as_deref()) {
-                            Ok(()) => {
-                                self.status_msg = format!("Running {name}");
-                                self.vm = Some(vm);
-                                self.loaded_jar_path = Some(path);
-                                self.paused = false;
-                                self.lcd_texture = None;
-                                self.held_j2me_codes.clear();
-                            }
-                            Err(e) => {
-                                self.status_msg = format!("Failed to start MIDlet: {e}");
-                            }
-                        }
+            Ok(pkg) => self.start_loaded_package(pkg, Some(path)),
+            Err(e) => {
+                self.status_msg = format!("Failed to load JAR: {e}");
+            }
+        }
+    }
+
+    fn start_loaded_package(&mut self, pkg: JarPackage, path: Option<PathBuf>) {
+        let name = pkg.suite_name();
+        let cfg = EmulatorConfig {
+            screen_width: self.screen_w,
+            screen_height: self.screen_h,
+            rms_in_memory: false,
+            trace_natives: self.trace_natives,
+            enable_audio: true,
+        };
+        match Vm::new(pkg, cfg) {
+            Ok(mut vm) => {
+                vm.audio.set_muted(self.muted);
+                vm.audio.set_master_volume(self.volume);
+                match vm.start_midlet(self.midlet_override.as_deref()) {
+                    Ok(()) => {
+                        self.status_msg = format!("Running {name}");
+                        self.vm = Some(vm);
+                        self.loaded_jar_path = path;
+                        self.paused = false;
+                        self.lcd_texture = None;
+                        self.held_j2me_codes.clear();
                     }
                     Err(e) => {
-                        self.status_msg = format!("VM init error: {e}");
+                        self.status_msg = format!("Failed to start MIDlet: {e}");
                     }
                 }
             }
             Err(e) => {
-                self.status_msg = format!("Failed to load JAR: {e}");
+                self.status_msg = format!("VM init error: {e}");
             }
         }
     }
@@ -219,14 +249,16 @@ impl EmulatorApp {
         self.picker_rx = Some(rx);
         self.status_msg = "Opening file picker...".into();
         std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("Open J2ME JAR / JAD File")
-                .add_filter("J2ME Games & Apps", &["jar", "jad", "JAR", "JAD"])
-                .add_filter("All Files", &["*"]);
-            if start_dir.is_dir() {
-                dialog = dialog.set_directory(&start_dir);
-            }
-            let chosen = dialog.pick_file();
+            let chosen = run_async_dialog(async move {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Open J2ME JAR / JAD File")
+                    .add_filter("J2ME Games & Apps", &["jar", "jad", "JAR", "JAD"])
+                    .add_filter("All Files", &["*"]);
+                if start_dir.is_dir() {
+                    dialog = dialog.set_directory(&start_dir);
+                }
+                dialog.pick_file().await.map(|h| h.path().to_path_buf())
+            });
             let _ = tx.send(PickerResult::File(chosen));
             ctx_clone.request_repaint();
         });
@@ -242,11 +274,14 @@ impl EmulatorApp {
         self.picker_rx = Some(rx);
         self.status_msg = "Opening folder picker...".into();
         std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new().set_title("Select Folder with J2ME JARs");
-            if start_dir.is_dir() {
-                dialog = dialog.set_directory(&start_dir);
-            }
-            let chosen = dialog.pick_folder();
+            let chosen = run_async_dialog(async move {
+                let mut dialog =
+                    rfd::AsyncFileDialog::new().set_title("Select Folder with J2ME JARs");
+                if start_dir.is_dir() {
+                    dialog = dialog.set_directory(&start_dir);
+                }
+                dialog.pick_folder().await.map(|h| h.path().to_path_buf())
+            });
             let _ = tx.send(PickerResult::Folder(chosen));
             ctx_clone.request_repaint();
         });
@@ -418,16 +453,44 @@ impl eframe::App for EmulatorApp {
         // Poll native file/folder picker results
         self.poll_picker();
 
-        // Handle drag-and-drop .jar / .jad files
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if let Some(path) = dropped.into_iter().next() {
-            self.launch_jar(path);
+        // Handle drag-and-drop .jar / .jad files (both path-based and bytes-based)
+        let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(file) = dropped.into_iter().next() {
+            if let Some(path) = file.path {
+                self.custom_jar_input = path.display().to_string();
+                if let Some(parent) = path.parent() {
+                    self.scan_dir = parent.display().to_string();
+                    self.refresh_library();
+                }
+                self.launch_jar(path);
+            } else if let Some(bytes) = file.bytes {
+                self.launch_jar_bytes(file.name, &bytes);
+            }
+        }
+
+        // Also support Ctrl+V / Cmd+V pasting a file path or file:// URI when not typing
+        if !ctx.wants_keyboard_input() {
+            let pasted: Option<String> = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Paste(text) => Some(text.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(raw) = pasted {
+                let cleaned = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                let decoded = cleaned.strip_prefix("file://").unwrap_or(cleaned);
+                let p = PathBuf::from(decoded);
+                if p.is_file() {
+                    self.custom_jar_input = p.display().to_string();
+                    self.launch_jar(p);
+                }
+            }
         }
 
         // Physical keyboard -> J2ME keypad
@@ -832,6 +895,34 @@ impl eframe::App for EmulatorApp {
             });
         });
 
+        // Visual drag-and-drop hover overlay
+        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
+        if !hovered_files.is_empty() {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("dnd_overlay"),
+            ));
+            let rect = ctx.screen_rect();
+            painter.rect_filled(
+                rect,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(15, 23, 42, 200),
+            );
+            let label = hovered_files
+                .first()
+                .and_then(|f| f.path.as_ref())
+                .and_then(|p| p.file_name())
+                .map(|n| format!("Drop to launch: {}", n.to_string_lossy()))
+                .unwrap_or_else(|| "Drop .jar / .jad file to launch".to_string());
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(24.0),
+                egui::Color32::from_rgb(56, 189, 248),
+            );
+        }
+
         // Optional built-in visual file browser modal (works on any OS/WM, picks JAR/JAD or any file)
         self.render_file_browser_modal(ctx);
 
@@ -873,7 +964,10 @@ impl EmulatorApp {
                             self.browser_selected = None;
                         }
                     }
-                    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                    if let Some(home) = std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(PathBuf::from)
+                    {
                         if ui.button("Home").clicked() {
                             self.browser_dir = home.clone();
                             self.browser_selected = None;
@@ -974,4 +1068,22 @@ impl EmulatorApp {
             self.launch_jar(target);
         }
     }
+}
+
+/// Runs an `rfd::AsyncFileDialog` future inside a local Tokio runtime so XDG Desktop Portal
+/// (`zbus` / `ashpd`) on Linux, Win32 `IFileDialog` on Windows, and Cocoa `NSOpenPanel` on macOS
+/// all execute cleanly without panicking from a missing Tokio reactor.
+fn run_async_dialog<F, T>(fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = Option<T>>,
+{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        rt.block_on(fut)
+    }))
+    .ok()
+    .flatten()
 }
