@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -7,6 +8,11 @@ use eframe::egui;
 use crate::jar::JarPackage;
 use crate::keypad;
 use crate::vm::{EmulatorConfig, InputEvent, Vm};
+
+enum PickerResult {
+    File(Option<PathBuf>),
+    Folder(Option<PathBuf>),
+}
 
 #[derive(Debug, Clone)]
 struct LibraryEntry {
@@ -60,6 +66,12 @@ struct EmulatorApp {
     scan_dir: String,
     custom_jar_input: String,
     library: Vec<LibraryEntry>,
+    picker_rx: Option<Receiver<PickerResult>>,
+    // Built-in visual file browser modal
+    browser_open: bool,
+    browser_dir: PathBuf,
+    browser_jar_only: bool,
+    browser_selected: Option<PathBuf>,
 
     // Rendering & input state
     lcd_texture: Option<egui::TextureHandle>,
@@ -96,6 +108,11 @@ impl EmulatorApp {
             scan_dir: default_dir.clone(),
             custom_jar_input: String::new(),
             library: Vec::new(),
+            picker_rx: None,
+            browser_open: false,
+            browser_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            browser_jar_only: false,
+            browser_selected: None,
             lcd_texture: None,
             rgba_scratch: Vec::new(),
             held_phys_keys: HashSet::new(),
@@ -189,6 +206,86 @@ impl EmulatorApp {
     fn restart_current(&mut self) {
         if let Some(p) = self.loaded_jar_path.clone() {
             self.launch_jar(p);
+        }
+    }
+
+    fn open_file_picker(&mut self, ctx: &egui::Context) {
+        if self.picker_rx.is_some() {
+            return;
+        }
+        let start_dir = PathBuf::from(&self.scan_dir);
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.picker_rx = Some(rx);
+        self.status_msg = "Opening file picker...".into();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Open J2ME JAR / JAD File")
+                .add_filter("J2ME Games & Apps", &["jar", "jad", "JAR", "JAD"])
+                .add_filter("All Files", &["*"]);
+            if start_dir.is_dir() {
+                dialog = dialog.set_directory(&start_dir);
+            }
+            let chosen = dialog.pick_file();
+            let _ = tx.send(PickerResult::File(chosen));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn open_folder_picker(&mut self, ctx: &egui::Context) {
+        if self.picker_rx.is_some() {
+            return;
+        }
+        let start_dir = PathBuf::from(&self.scan_dir);
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.picker_rx = Some(rx);
+        self.status_msg = "Opening folder picker...".into();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Select Folder with J2ME JARs");
+            if start_dir.is_dir() {
+                dialog = dialog.set_directory(&start_dir);
+            }
+            let chosen = dialog.pick_folder();
+            let _ = tx.send(PickerResult::Folder(chosen));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_picker(&mut self) {
+        let Some(rx) = &self.picker_rx else { return };
+        match rx.try_recv() {
+            Ok(PickerResult::File(Some(path))) => {
+                self.picker_rx = None;
+                self.custom_jar_input = path.display().to_string();
+                if let Some(parent) = path.parent() {
+                    self.scan_dir = parent.display().to_string();
+                    self.refresh_library();
+                }
+                self.launch_jar(path);
+            }
+            Ok(PickerResult::File(None)) => {
+                self.picker_rx = None;
+                self.status_msg = "File selection cancelled.".into();
+            }
+            Ok(PickerResult::Folder(Some(dir))) => {
+                self.picker_rx = None;
+                self.scan_dir = dir.display().to_string();
+                self.refresh_library();
+                self.status_msg = format!(
+                    "Found {} J2ME app(s) in {}",
+                    self.library.len(),
+                    self.scan_dir
+                );
+            }
+            Ok(PickerResult::Folder(None)) => {
+                self.picker_rx = None;
+                self.status_msg = "Folder selection cancelled.".into();
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.picker_rx = None;
+            }
         }
     }
 
@@ -318,6 +415,9 @@ impl eframe::App for EmulatorApp {
         self.last_frame = now;
         self.fps_smooth = self.fps_smooth * 0.9 + (1.0 / dt) * 0.1;
 
+        // Poll native file/folder picker results
+        self.poll_picker();
+
         // Handle drag-and-drop .jar / .jad files
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -347,8 +447,15 @@ impl eframe::App for EmulatorApp {
         // Top toolbar
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.heading("j2me-rust");
+                ui.heading("RustJ2ME");
                 ui.separator();
+
+                if ui.button("Open JAR...").clicked() {
+                    self.open_file_picker(ctx);
+                }
+                if ui.button("File Browser").clicked() {
+                    self.browser_open = !self.browser_open;
+                }
 
                 let running = self.vm.is_some();
                 if ui
@@ -444,18 +551,51 @@ impl eframe::App for EmulatorApp {
 
         // Left sidebar: App Library & JAR Loader
         egui::SidePanel::left("library_panel")
-            .default_width(230.0)
+            .default_width(240.0)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.heading("Apps & Games");
-                ui.label("Drag & drop any .jar/.jad here, or pick one below:");
+                ui.label("Pick a .jar/.jad file or drag & drop it here:");
                 ui.add_space(4.0);
 
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.custom_jar_input);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Open File...")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(37, 99, 235)),
+                        )
+                        .clicked()
+                    {
+                        self.open_file_picker(ctx);
+                    }
+                    if ui.button("Folder...").clicked() {
+                        self.open_folder_picker(ctx);
+                    }
+                    if ui.button("Browse").clicked() {
+                        self.browser_open = true;
+                    }
+                });
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_jar_input)
+                            .hint_text("Or paste path to .jar / .jad"),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let p = PathBuf::from(self.custom_jar_input.trim());
+                        if !self.custom_jar_input.trim().is_empty() {
+                            self.launch_jar(p);
+                        }
+                    }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Load JAR Path").clicked() && !self.custom_jar_input.trim().is_empty() {
+                    if ui.button("Load Path").clicked() && !self.custom_jar_input.trim().is_empty()
+                    {
                         let p = PathBuf::from(self.custom_jar_input.trim());
                         self.launch_jar(p);
                     }
@@ -572,8 +712,20 @@ impl eframe::App for EmulatorApp {
                         .show(ui, |ui| {
                             ui.set_max_width(lcd_w.max(260.0) + 12.0);
                             ui.vertical_centered(|ui| {
+                                // Clean painted earpiece grille + brand label (no missing-glyph symbols)
+                                let (slot_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(56.0, 5.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    slot_rect,
+                                    2.5,
+                                    egui::Color32::from_rgb(51, 65, 85),
+                                );
+                                ui.add_space(3.0);
                                 ui.small(
-                                    egui::RichText::new("●  ━━━  J2ME-RUST  ━━━  ●")
+                                    egui::RichText::new("RUSTJ2ME")
+                                        .strong()
                                         .color(egui::Color32::from_rgb(148, 163, 184)),
                                 );
                                 ui.add_space(6.0);
@@ -638,21 +790,21 @@ impl eframe::App for EmulatorApp {
                                     ui.add_space(pad);
                                     self.keypad_button(ui, "SOFT 1", keypad::KEY_SOFT_LEFT, soft_sz);
                                     ui.add_space(16.0);
-                                    self.keypad_button(ui, "▲", keypad::KEY_UP, dpad_sz);
+                                    self.keypad_button(ui, "UP", keypad::KEY_UP, dpad_sz);
                                     ui.add_space(16.0);
                                     self.keypad_button(ui, "SOFT 2", keypad::KEY_SOFT_RIGHT, soft_sz);
                                 });
                                 ui.horizontal(|ui| {
                                     let pad = ((lcd_w - 160.0) * 0.5).max(0.0);
                                     ui.add_space(pad);
-                                    self.keypad_button(ui, "◄", keypad::KEY_LEFT, dpad_sz);
+                                    self.keypad_button(ui, "<", keypad::KEY_LEFT, dpad_sz);
                                     self.keypad_button(ui, "OK", keypad::KEY_FIRE, dpad_sz);
-                                    self.keypad_button(ui, "►", keypad::KEY_RIGHT, dpad_sz);
+                                    self.keypad_button(ui, ">", keypad::KEY_RIGHT, dpad_sz);
                                 });
                                 ui.horizontal(|ui| {
                                     let pad = ((lcd_w - 50.0) * 0.5).max(0.0);
                                     ui.add_space(pad);
-                                    self.keypad_button(ui, "▼", keypad::KEY_DOWN, dpad_sz);
+                                    self.keypad_button(ui, "DN", keypad::KEY_DOWN, dpad_sz);
                                 });
 
                                 ui.add_space(6.0);
@@ -663,7 +815,7 @@ impl eframe::App for EmulatorApp {
                                     [("1", keypad::KEY_NUM1), ("2 abc", keypad::KEY_NUM2), ("3 def", keypad::KEY_NUM3)],
                                     [("4 ghi", keypad::KEY_NUM4), ("5 jkl", keypad::KEY_NUM5), ("6 mno", keypad::KEY_NUM6)],
                                     [("7 pqrs", keypad::KEY_NUM7), ("8 tuv", keypad::KEY_NUM8), ("9 wxyz", keypad::KEY_NUM9)],
-                                    [("*", keypad::KEY_STAR), ("0 ␣", keypad::KEY_NUM0), ("#", keypad::KEY_POUND)],
+                                    [("*", keypad::KEY_STAR), ("0 _", keypad::KEY_NUM0), ("#", keypad::KEY_POUND)],
                                 ];
                                 for row in rows {
                                     ui.horizontal(|ui| {
@@ -680,9 +832,146 @@ impl eframe::App for EmulatorApp {
             });
         });
 
-        // Request continuous repaint at ~60fps when running
+        // Optional built-in visual file browser modal (works on any OS/WM, picks JAR/JAD or any file)
+        self.render_file_browser_modal(ctx);
+
+        // Request continuous repaint at ~60fps when running, or poll while native picker is open
         if self.vm.is_some() && !self.paused {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.picker_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+
+impl EmulatorApp {
+    fn render_file_browser_modal(&mut self, ctx: &egui::Context) {
+        if !self.browser_open {
+            return;
+        }
+        let mut open = self.browser_open;
+        let mut launch_target: Option<PathBuf> = None;
+
+        egui::Window::new("File Browser — Select JAR / JAD or File")
+            .open(&mut open)
+            .default_width(540.0)
+            .default_height(420.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                // Navigation shortcuts
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Up (..)").clicked() {
+                        if let Some(parent) = self.browser_dir.parent() {
+                            self.browser_dir = parent.to_path_buf();
+                            self.browser_selected = None;
+                        }
+                    }
+                    if ui.button("Examples").clicked() {
+                        let ex = PathBuf::from("examples");
+                        if ex.is_dir() {
+                            self.browser_dir = ex.canonicalize().unwrap_or(ex);
+                            self.browser_selected = None;
+                        }
+                    }
+                    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                        if ui.button("Home").clicked() {
+                            self.browser_dir = home.clone();
+                            self.browser_selected = None;
+                        }
+                        let dl = home.join("Downloads");
+                        if dl.is_dir() && ui.button("Downloads").clicked() {
+                            self.browser_dir = dl;
+                            self.browser_selected = None;
+                        }
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.browser_jar_only, "Only .jar / .jad");
+                });
+
+                ui.monospace(self.browser_dir.display().to_string());
+                ui.separator();
+
+                let mut dirs = Vec::new();
+                let mut files = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&self.browser_dir) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        if p.is_dir() {
+                            dirs.push((name, p));
+                        } else {
+                            let is_j2me = p
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("jar") || e.eq_ignore_ascii_case("jad"))
+                                .unwrap_or(false);
+                            if !self.browser_jar_only || is_j2me {
+                                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                                files.push((name, p, is_j2me, size));
+                            }
+                        }
+                    }
+                }
+                dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+                files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+                let mut next_dir: Option<PathBuf> = None;
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        for (name, p) in dirs {
+                            let resp = ui.selectable_label(false, format!("[DIR]  {name}/"));
+                            if resp.clicked() || resp.double_clicked() {
+                                next_dir = Some(p);
+                            }
+                        }
+                        for (name, p, is_j2me, size) in files {
+                            let selected = self.browser_selected.as_ref() == Some(&p);
+                            let tag = if is_j2me { "[JAR]" } else { "[FILE]" };
+                            let kb = (size + 1023) / 1024;
+                            let label = format!("{tag}  {name}  ({kb} KB)");
+                            let resp = ui.selectable_label(selected, label);
+                            if resp.clicked() {
+                                self.browser_selected = Some(p.clone());
+                            }
+                            if resp.double_clicked() {
+                                launch_target = Some(p);
+                            }
+                        }
+                    });
+                if let Some(nd) = next_dir {
+                    self.browser_dir = nd;
+                    self.browser_selected = None;
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let can_open = self.browser_selected.is_some();
+                    if ui
+                        .add_enabled(can_open, egui::Button::new("Open Selected File"))
+                        .clicked()
+                    {
+                        launch_target = self.browser_selected.clone();
+                    }
+                    if ui.button("Use Current Folder in Library").clicked() {
+                        self.scan_dir = self.browser_dir.display().to_string();
+                        self.refresh_library();
+                    }
+                });
+            });
+
+        self.browser_open = open;
+        if let Some(target) = launch_target {
+            self.browser_open = false;
+            self.custom_jar_input = target.display().to_string();
+            if let Some(parent) = target.parent() {
+                self.scan_dir = parent.display().to_string();
+                self.refresh_library();
+            }
+            self.launch_jar(target);
         }
     }
 }
