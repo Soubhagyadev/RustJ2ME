@@ -467,35 +467,42 @@ impl EmulatorApp {
         sub: &str,
         key_code: i32,
         size: egui::Vec2,
-        accent: Option<egui::Color32>,
+        accent: Option<(egui::Color32, egui::Color32)>,
     ) {
         let active = self.held_j2me_codes.contains(&key_code);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let hovered = resp.hovered();
 
+        let (base_bg, base_border) = accent.unwrap_or((
+            egui::Color32::from_rgb(36, 36, 39),
+            egui::Color32::from_rgb(66, 66, 72),
+        ));
+
         let bg = if active {
-            egui::Color32::from_rgb(37, 99, 235)
+            egui::Color32::from_rgb(82, 82, 88)
         } else if hovered {
-            egui::Color32::from_rgb(45, 58, 79)
-        } else if let Some(acc) = accent {
-            acc
+            egui::Color32::from_rgb(
+                base_bg.r().saturating_add(16),
+                base_bg.g().saturating_add(16),
+                base_bg.b().saturating_add(16),
+            )
         } else {
-            egui::Color32::from_rgb(28, 37, 54)
+            base_bg
         };
         let border = if active {
-            egui::Color32::from_rgb(96, 165, 250)
+            egui::Color32::from_rgb(200, 200, 205)
         } else if hovered {
-            egui::Color32::from_rgb(100, 116, 139)
+            egui::Color32::from_rgb(120, 120, 128)
         } else {
-            egui::Color32::from_rgb(56, 70, 92)
+            base_border
         };
 
         let p = ui.painter();
         p.rect(
             rect,
-            8.0,
+            2.0,
             bg,
-            egui::Stroke::new(1.2_f32, border),
+            egui::Stroke::new(1.0_f32, border),
             egui::StrokeKind::Inside,
         );
 
@@ -504,23 +511,23 @@ impl EmulatorApp {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 primary,
-                egui::FontId::proportional(14.0),
-                egui::Color32::WHITE,
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_rgb(235, 235, 240),
             );
         } else {
             p.text(
                 egui::pos2(rect.center().x, rect.center().y - 6.0),
                 egui::Align2::CENTER_CENTER,
                 primary,
-                egui::FontId::proportional(15.0),
-                egui::Color32::WHITE,
+                egui::FontId::proportional(14.0),
+                egui::Color32::from_rgb(235, 235, 240),
             );
             p.text(
                 egui::pos2(rect.center().x, rect.center().y + 9.0),
                 egui::Align2::CENTER_CENTER,
                 sub,
-                egui::FontId::proportional(10.0),
-                egui::Color32::from_rgb(148, 163, 184),
+                egui::FontId::proportional(9.5),
+                egui::Color32::from_rgb(155, 155, 162),
             );
         }
 
@@ -549,13 +556,29 @@ impl EmulatorApp {
     }
 
     fn render_phone_keypad(&mut self, ui: &mut egui::Ui, keypad_w: f32) {
-        let gap = 6.0;
+        let gap = 5.0;
+        let green_btn = Some((
+            egui::Color32::from_rgb(26, 74, 42),
+            egui::Color32::from_rgb(56, 132, 78),
+        ));
+        let red_btn = Some((
+            egui::Color32::from_rgb(86, 28, 34),
+            egui::Color32::from_rgb(148, 54, 62),
+        ));
+        let dpad_btn = Some((
+            egui::Color32::from_rgb(46, 46, 50),
+            egui::Color32::from_rgb(78, 78, 86),
+        ));
+        let ok_btn = Some((
+            egui::Color32::from_rgb(60, 60, 66),
+            egui::Color32::from_rgb(106, 106, 114),
+        ));
 
-        // Softkeys + 4-way D-Pad + T9 numeric keypad in a full-width 3-column phone grid
+        // Softkeys + 4-way D-Pad + T9 numeric keypad in a crisp square 3-column hardware grid
         egui::Frame::NONE
-            .fill(egui::Color32::from_rgb(20, 28, 44))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 58, 80)))
-            .corner_radius(12.0)
+            .fill(egui::Color32::from_rgb(24, 24, 27))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 56, 62)))
+            .corner_radius(2.0)
             .inner_margin(8.0)
             .show(ui, |ui| {
                 let inner_w = (keypad_w - 16.0).max(200.0);
@@ -566,89 +589,40 @@ impl EmulatorApp {
                 egui::Grid::new("dpad_grid")
                     .spacing(egui::vec2(gap, gap))
                     .show(ui, |ui| {
-                        // Row 1: Left Softkey | UP | Right Softkey
+                        // Row 1: Left Softkey (Green) | UP | Right Softkey (Red)
                         self.phone_key_button(
                             ui,
                             "SOFT 1",
                             "",
                             keypad::KEY_SOFT_LEFT,
                             soft_sz,
-                            Some(egui::Color32::from_rgb(22, 62, 52)),
+                            green_btn,
                         );
-                        self.phone_key_button(
-                            ui,
-                            "UP",
-                            "",
-                            keypad::KEY_UP,
-                            dpad_sz,
-                            Some(egui::Color32::from_rgb(38, 49, 70)),
-                        );
+                        self.phone_key_button(ui, "UP", "", keypad::KEY_UP, dpad_sz, dpad_btn);
                         self.phone_key_button(
                             ui,
                             "SOFT 2",
                             "",
                             keypad::KEY_SOFT_RIGHT,
                             soft_sz,
-                            Some(egui::Color32::from_rgb(76, 32, 42)),
+                            red_btn,
                         );
                         ui.end_row();
 
                         // Row 2: LEFT | OK | RIGHT
-                        self.phone_key_button(
-                            ui,
-                            "<",
-                            "",
-                            keypad::KEY_LEFT,
-                            dpad_sz,
-                            Some(egui::Color32::from_rgb(38, 49, 70)),
-                        );
-                        self.phone_key_button(
-                            ui,
-                            "OK",
-                            "",
-                            keypad::KEY_FIRE,
-                            dpad_sz,
-                            Some(egui::Color32::from_rgb(29, 78, 216)),
-                        );
-                        self.phone_key_button(
-                            ui,
-                            ">",
-                            "",
-                            keypad::KEY_RIGHT,
-                            dpad_sz,
-                            Some(egui::Color32::from_rgb(38, 49, 70)),
-                        );
+                        self.phone_key_button(ui, "<", "", keypad::KEY_LEFT, dpad_sz, dpad_btn);
+                        self.phone_key_button(ui, "OK", "", keypad::KEY_FIRE, dpad_sz, ok_btn);
+                        self.phone_key_button(ui, ">", "", keypad::KEY_RIGHT, dpad_sz, dpad_btn);
                         ui.end_row();
 
-                        // Row 3: CALL/MENU | DOWN | CLEAR
-                        self.phone_key_button(
-                            ui,
-                            "MENU",
-                            "",
-                            keypad::KEY_SOFT_LEFT,
-                            soft_sz,
-                            Some(egui::Color32::from_rgb(24, 34, 50)),
-                        );
-                        self.phone_key_button(
-                            ui,
-                            "DN",
-                            "",
-                            keypad::KEY_DOWN,
-                            dpad_sz,
-                            Some(egui::Color32::from_rgb(38, 49, 70)),
-                        );
-                        self.phone_key_button(
-                            ui,
-                            "CLR",
-                            "",
-                            keypad::KEY_CLEAR,
-                            soft_sz,
-                            Some(egui::Color32::from_rgb(24, 34, 50)),
-                        );
+                        // Row 3: MENU | DOWN | CLEAR
+                        self.phone_key_button(ui, "MENU", "", keypad::KEY_SOFT_LEFT, soft_sz, None);
+                        self.phone_key_button(ui, "DN", "", keypad::KEY_DOWN, dpad_sz, dpad_btn);
+                        self.phone_key_button(ui, "CLR", "", keypad::KEY_CLEAR, soft_sz, None);
                         ui.end_row();
                     });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
 
@@ -858,7 +832,7 @@ impl eframe::App for EmulatorApp {
             });
         });
 
-        // Left sidebar: Clean Game & App Cards with real JAR Icons
+        // Left sidebar: Crisp square-box Library list with real JAR icons
         egui::SidePanel::left("library_panel")
             .default_width(250.0)
             .resizable(true)
@@ -877,56 +851,63 @@ impl eframe::App for EmulatorApp {
                 let mut to_launch: Option<PathBuf> = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if entries.is_empty() {
-                        ui.weak("No .jar/.jad apps found.\nUse 'Open JAR...' or 'File Browser...' above.");
+                        ui.weak(
+                            "No .jar/.jad apps found.\nUse 'Open JAR...' or 'File Browser...' above.",
+                        );
                     }
                     for entry in &entries {
                         let selected = self.loaded_jar_path.as_ref() == Some(&entry.path);
                         let tex_id = self.ensure_icon_texture(ctx, entry);
 
-                        let frame = egui::Frame::group(ui.style())
+                        let frame = egui::Frame::NONE
                             .fill(if selected {
-                                egui::Color32::from_rgb(30, 58, 138)
+                                egui::Color32::from_rgb(48, 48, 52)
                             } else {
-                                egui::Color32::from_rgb(24, 30, 44)
+                                egui::Color32::from_rgb(28, 28, 31)
                             })
                             .stroke(egui::Stroke::new(
                                 1.0_f32,
                                 if selected {
-                                    egui::Color32::from_rgb(96, 165, 250)
+                                    egui::Color32::from_rgb(130, 130, 138)
                                 } else {
-                                    egui::Color32::from_rgb(45, 55, 72)
+                                    egui::Color32::from_rgb(52, 52, 58)
                                 },
                             ))
-                            .corner_radius(8.0)
-                            .inner_margin(8.0);
+                            .corner_radius(0.0)
+                            .inner_margin(6.0);
 
                         let resp = frame
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    // App icon (38x38) or monogram badge
-                                    let icon_sz = egui::vec2(38.0, 38.0);
+                                    // Square app icon (36x36) or neutral square monogram
+                                    let icon_sz = egui::vec2(36.0, 36.0);
                                     if let Some(tid) = tex_id {
-                                        ui.add(
-                                            egui::Image::new((tid, icon_sz))
-                                                .corner_radius(6.0),
-                                        );
+                                        ui.add(egui::Image::new((tid, icon_sz)).corner_radius(0.0));
                                     } else {
                                         let (rect, _) =
                                             ui.allocate_exact_size(icon_sz, egui::Sense::hover());
-                                        let bg = badge_color(&entry.title);
-                                        ui.painter().rect_filled(rect, 6.0, bg);
+                                        ui.painter().rect(
+                                            rect,
+                                            0.0,
+                                            egui::Color32::from_rgb(42, 42, 46),
+                                            egui::Stroke::new(
+                                                1.0_f32,
+                                                egui::Color32::from_rgb(70, 70, 76),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
                                         let initials = app_initials(&entry.title);
                                         ui.painter().text(
                                             rect.center(),
                                             egui::Align2::CENTER_CENTER,
                                             initials,
-                                            egui::FontId::proportional(14.0),
-                                            egui::Color32::WHITE,
+                                            egui::FontId::proportional(13.0),
+                                            egui::Color32::from_rgb(210, 210, 215),
                                         );
                                     }
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
                                     ui.vertical(|ui| {
                                         ui.strong(&entry.title);
                                         let subtitle = if !entry.vendor.is_empty() {
@@ -936,7 +917,7 @@ impl eframe::App for EmulatorApp {
                                         };
                                         ui.small(
                                             egui::RichText::new(subtitle)
-                                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                .color(egui::Color32::from_rgb(155, 155, 162)),
                                         );
                                     });
                                 });
@@ -947,7 +928,7 @@ impl eframe::App for EmulatorApp {
                         if resp.clicked() {
                             to_launch = Some(entry.path.clone());
                         }
-                        ui.add_space(5.0);
+                        ui.add_space(3.0);
                     }
                 });
                 if let Some(p) = to_launch {
@@ -1020,33 +1001,33 @@ impl eframe::App for EmulatorApp {
                     let lcd_h = self.screen_h as f32 * self.scale;
                     let phone_inner_w = lcd_w.max(280.0);
 
-                    // Phone casing frame
+                    // Phone casing frame (neutral dark graphite, crisp hardware corners)
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(15, 23, 42))
+                        .fill(egui::Color32::from_rgb(20, 20, 23))
                         .stroke(egui::Stroke::new(
-                            2.0_f32,
-                            egui::Color32::from_rgb(71, 85, 105),
+                            1.5_f32,
+                            egui::Color32::from_rgb(66, 66, 72),
                         ))
-                        .corner_radius(20.0)
-                        .inner_margin(14.0)
+                        .corner_radius(4.0)
+                        .inner_margin(12.0)
                         .show(ui, |ui| {
                             ui.set_width(phone_inner_w);
                             ui.vertical_centered(|ui| {
                                 // Clean painted earpiece grille + brand label
                                 let (slot_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(56.0, 5.0),
+                                    egui::vec2(56.0, 4.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect_filled(
                                     slot_rect,
-                                    2.5,
-                                    egui::Color32::from_rgb(51, 65, 85),
+                                    1.0,
+                                    egui::Color32::from_rgb(66, 66, 72),
                                 );
                                 ui.add_space(3.0);
                                 ui.small(
                                     egui::RichText::new("RUSTJ2ME")
                                         .strong()
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                        .color(egui::Color32::from_rgb(155, 155, 162)),
                                 );
                                 ui.add_space(6.0);
 
@@ -1090,15 +1071,15 @@ impl eframe::App for EmulatorApp {
                                     );
                                     ui.painter().rect_filled(
                                         rect,
-                                        4.0,
-                                        egui::Color32::from_rgb(10, 15, 28),
+                                        0.0,
+                                        egui::Color32::from_rgb(12, 12, 14),
                                     );
                                     ui.painter().text(
                                         rect.center(),
                                         egui::Align2::CENTER_CENTER,
                                         "Pick a game from the Library,\nclick 'Open JAR...', or drop a .jar here",
                                         egui::FontId::proportional(14.0),
-                                        egui::Color32::from_rgb(148, 163, 184),
+                                        egui::Color32::from_rgb(155, 155, 162),
                                     );
                                 }
 
@@ -1123,7 +1104,7 @@ impl eframe::App for EmulatorApp {
             painter.rect_filled(
                 rect,
                 0.0,
-                egui::Color32::from_rgba_unmultiplied(15, 23, 42, 200),
+                egui::Color32::from_rgba_unmultiplied(18, 18, 20, 210),
             );
             let label = hovered_files
                 .first()
@@ -1135,8 +1116,8 @@ impl eframe::App for EmulatorApp {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::proportional(24.0),
-                egui::Color32::from_rgb(56, 189, 248),
+                egui::FontId::proportional(22.0),
+                egui::Color32::WHITE,
             );
         }
 
@@ -1195,21 +1176,6 @@ fn app_initials(title: &str) -> String {
             .collect::<String>()
             .to_ascii_uppercase()
     }
-}
-
-fn badge_color(title: &str) -> egui::Color32 {
-    let hash = title
-        .bytes()
-        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-    let palette = [
-        egui::Color32::from_rgb(37, 99, 235),
-        egui::Color32::from_rgb(22, 163, 74),
-        egui::Color32::from_rgb(147, 51, 234),
-        egui::Color32::from_rgb(217, 119, 6),
-        egui::Color32::from_rgb(225, 29, 72),
-        egui::Color32::from_rgb(13, 148, 136),
-    ];
-    palette[(hash as usize) % palette.len()]
 }
 
 /// Runs an `rfd::AsyncFileDialog` future inside a local Tokio runtime so XDG Desktop Portal
