@@ -1,0 +1,15 @@
+[package]
+name = "j2me-rust"
+version = "0.1.0"
+edition = "2024"
+description = "A J2ME (CLDC 1.1 / MIDP 2.0 / M3G 3D / MMAPI / Nokia UI) emulator written in Rust"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

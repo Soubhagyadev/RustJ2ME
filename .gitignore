@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Example MIDlet build intermediates (keep prebuilt examples/*.jar)
+/examples/.build/
+
+# Runtime screenshots & local logs
+screenshot_*.png
+*.log
+.DS_Store
+Thumbs.db
