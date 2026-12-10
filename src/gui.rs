@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::graphics::Surface;
 use crate::jar::JarPackage;
 use crate::keypad;
 use crate::vm::{EmulatorConfig, InputEvent, Vm};
@@ -14,11 +15,13 @@ enum PickerResult {
     Folder(Option<PathBuf>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct LibraryEntry {
     path: PathBuf,
     title: String,
+    vendor: String,
     midlet_class: String,
+    icon_rgba: Option<(usize, usize, Vec<u8>)>,
 }
 
 pub struct GuiLaunchOptions {
@@ -34,8 +37,8 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), String> {
     let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustJ2ME — J2ME Phone Emulator")
-            .with_inner_size([1060.0, 820.0])
-            .with_min_inner_size([720.0, 620.0])
+            .with_inner_size([1080.0, 860.0])
+            .with_min_inner_size([740.0, 660.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -81,16 +84,12 @@ struct EmulatorApp {
     show_inspector: bool,
     status_msg: String,
 
-    // Library / file loading
-    scan_dir: String,
-    custom_jar_input: String,
+    // Library / native system file & folder picker
+    scan_dir: PathBuf,
+    recent_paths: Vec<PathBuf>,
     library: Vec<LibraryEntry>,
+    icon_textures: HashMap<PathBuf, egui::TextureHandle>,
     picker_rx: Option<Receiver<PickerResult>>,
-    // Built-in visual file browser modal
-    browser_open: bool,
-    browser_dir: PathBuf,
-    browser_jar_only: bool,
-    browser_selected: Option<PathBuf>,
 
     // Rendering & input state
     lcd_texture: Option<egui::TextureHandle>,
@@ -107,9 +106,9 @@ struct EmulatorApp {
 impl EmulatorApp {
     fn new(opts: GuiLaunchOptions) -> Self {
         let default_dir = if Path::new("examples").is_dir() {
-            "examples".to_string()
+            PathBuf::from("examples")
         } else {
-            ".".to_string()
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         };
         let mut app = Self {
             vm: None,
@@ -123,15 +122,13 @@ impl EmulatorApp {
             muted: false,
             volume: 75,
             show_inspector: true,
-            status_msg: "Drop a .jar / .jad file or pick a game from the Library.".into(),
-            scan_dir: default_dir.clone(),
-            custom_jar_input: String::new(),
+            status_msg: "Click 'Open JAR...' or drag & drop any .jar / .jad game onto the window."
+                .into(),
+            scan_dir: default_dir,
+            recent_paths: Vec::new(),
             library: Vec::new(),
+            icon_textures: HashMap::new(),
             picker_rx: None,
-            browser_open: false,
-            browser_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            browser_jar_only: false,
-            browser_selected: None,
             lcd_texture: None,
             rgba_scratch: Vec::new(),
             held_phys_keys: HashSet::new(),
@@ -142,44 +139,86 @@ impl EmulatorApp {
         };
         app.refresh_library();
         if let Some(jar_path) = opts.initial_jar {
-            app.launch_jar(jar_path);
+            app.remember_and_launch(jar_path);
         }
         app
     }
 
+    fn build_library_entry(path: PathBuf) -> Option<LibraryEntry> {
+        let pkg = JarPackage::from_file(&path).ok()?;
+        let title = pkg.suite_name();
+        let vendor = pkg
+            .manifest
+            .get("MIDlet-Vendor")
+            .cloned()
+            .unwrap_or_default();
+        let midlet_class = pkg
+            .midlets
+            .first()
+            .map(|m| m.class_name.replace('/', "."))
+            .unwrap_or_else(|| "(No MIDlet-1)".into());
+        let icon_rgba = extract_jar_icon(&pkg);
+        Some(LibraryEntry {
+            path,
+            title,
+            vendor,
+            midlet_class,
+            icon_rgba,
+        })
+    }
+
     fn refresh_library(&mut self) {
         self.library.clear();
-        let mut dirs = vec![PathBuf::from(&self.scan_dir)];
-        if self.scan_dir != "examples" && Path::new("examples").is_dir() {
-            dirs.push(PathBuf::from("examples"));
-        }
         let mut seen = HashSet::new();
+
+        // Always keep recently opened JARs at the top
+        for p in &self.recent_paths {
+            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if seen.insert(canon) {
+                if let Some(entry) = Self::build_library_entry(p.clone()) {
+                    self.library.push(entry);
+                }
+            }
+        }
+
+        // Scan active directory (and examples/ if present)
+        let mut dirs = vec![self.scan_dir.clone()];
+        let examples_dir = PathBuf::from("examples");
+        if examples_dir.is_dir() && self.scan_dir != examples_dir {
+            dirs.push(examples_dir);
+        }
+        let mut scanned = Vec::new();
         for dir in dirs {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in rd.flatten() {
                 let p = entry.path();
                 let ext = p
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_lowercase());
-                if matches!(ext.as_deref(), Some("jar" | "jad")) && seen.insert(p.clone()) {
-                    if let Ok(pkg) = JarPackage::from_file(&p) {
-                        let title = pkg.suite_name();
-                        let midlet_class = pkg
-                            .midlets
-                            .first()
-                            .map(|m| m.class_name.replace('/', "."))
-                            .unwrap_or_else(|| "(No MIDlet-1)".into());
-                        self.library.push(LibraryEntry {
-                            path: p,
-                            title,
-                            midlet_class,
-                        });
+                if matches!(ext.as_deref(), Some("jar" | "jad")) {
+                    let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+                    if seen.insert(canon) {
+                        if let Some(item) = Self::build_library_entry(p) {
+                            scanned.push(item);
+                        }
                     }
                 }
             }
         }
-        self.library.sort_by(|a, b| a.title.cmp(&b.title));
+        scanned.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        self.library.extend(scanned);
+    }
+
+    fn remember_and_launch(&mut self, path: PathBuf) {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        self.recent_paths
+            .retain(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) != canon);
+        self.recent_paths.insert(0, path.clone());
+        self.refresh_library();
+        self.launch_jar(path);
     }
 
     fn launch_jar_bytes(&mut self, name: String, bytes: &[u8]) {
@@ -243,11 +282,11 @@ impl EmulatorApp {
         if self.picker_rx.is_some() {
             return;
         }
-        let start_dir = PathBuf::from(&self.scan_dir);
+        let start_dir = self.scan_dir.clone();
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         self.picker_rx = Some(rx);
-        self.status_msg = "Opening file picker...".into();
+        self.status_msg = "Opening system file picker...".into();
         std::thread::spawn(move || {
             let chosen = run_async_dialog(async move {
                 let mut dialog = rfd::AsyncFileDialog::new()
@@ -268,15 +307,15 @@ impl EmulatorApp {
         if self.picker_rx.is_some() {
             return;
         }
-        let start_dir = PathBuf::from(&self.scan_dir);
+        let start_dir = self.scan_dir.clone();
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         self.picker_rx = Some(rx);
-        self.status_msg = "Opening folder picker...".into();
+        self.status_msg = "Opening system folder browser...".into();
         std::thread::spawn(move || {
             let chosen = run_async_dialog(async move {
                 let mut dialog =
-                    rfd::AsyncFileDialog::new().set_title("Select Folder with J2ME JARs");
+                    rfd::AsyncFileDialog::new().set_title("Select Folder with J2ME Games");
                 if start_dir.is_dir() {
                     dialog = dialog.set_directory(&start_dir);
                 }
@@ -292,12 +331,10 @@ impl EmulatorApp {
         match rx.try_recv() {
             Ok(PickerResult::File(Some(path))) => {
                 self.picker_rx = None;
-                self.custom_jar_input = path.display().to_string();
                 if let Some(parent) = path.parent() {
-                    self.scan_dir = parent.display().to_string();
-                    self.refresh_library();
+                    self.scan_dir = parent.to_path_buf();
                 }
-                self.launch_jar(path);
+                self.remember_and_launch(path);
             }
             Ok(PickerResult::File(None)) => {
                 self.picker_rx = None;
@@ -305,12 +342,12 @@ impl EmulatorApp {
             }
             Ok(PickerResult::Folder(Some(dir))) => {
                 self.picker_rx = None;
-                self.scan_dir = dir.display().to_string();
+                self.scan_dir = dir;
                 self.refresh_library();
                 self.status_msg = format!(
-                    "Found {} J2ME app(s) in {}",
+                    "Loaded {} J2ME app(s) from {}",
                     self.library.len(),
-                    self.scan_dir
+                    self.scan_dir.display()
                 );
             }
             Ok(PickerResult::Folder(None)) => {
@@ -344,7 +381,8 @@ impl EmulatorApp {
             (egui::Key::F1, keypad::KEY_SOFT_LEFT),
             (egui::Key::E, keypad::KEY_SOFT_RIGHT),
             (egui::Key::F2, keypad::KEY_SOFT_RIGHT),
-            (egui::Key::Backspace, keypad::KEY_SOFT_RIGHT),
+            (egui::Key::Backspace, keypad::KEY_CLEAR),
+            (egui::Key::Delete, keypad::KEY_CLEAR),
             (egui::Key::Num0, keypad::KEY_NUM0),
             (egui::Key::Num1, keypad::KEY_NUM1),
             (egui::Key::Num2, keypad::KEY_NUM2),
@@ -402,21 +440,90 @@ impl EmulatorApp {
         }
     }
 
-    fn keypad_button(&mut self, ui: &mut egui::Ui, label: &str, key_code: i32, size: egui::Vec2) {
+    fn ensure_icon_texture(
+        &mut self,
+        ctx: &egui::Context,
+        entry: &LibraryEntry,
+    ) -> Option<egui::TextureId> {
+        if let Some(tex) = self.icon_textures.get(&entry.path) {
+            return Some(tex.id());
+        }
+        let (w, h, rgba) = entry.icon_rgba.as_ref()?;
+        let img = egui::ColorImage::from_rgba_unmultiplied([*w, *h], rgba);
+        let tex = ctx.load_texture(
+            format!("icon_{}", entry.path.display()),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = tex.id();
+        self.icon_textures.insert(entry.path.clone(), tex);
+        Some(id)
+    }
+
+    fn phone_key_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        primary: &str,
+        sub: &str,
+        key_code: i32,
+        size: egui::Vec2,
+        accent: Option<egui::Color32>,
+    ) {
         let active = self.held_j2me_codes.contains(&key_code);
-        let fill = if active {
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        let hovered = resp.hovered();
+
+        let bg = if active {
             egui::Color32::from_rgb(37, 99, 235)
+        } else if hovered {
+            egui::Color32::from_rgb(45, 58, 79)
+        } else if let Some(acc) = accent {
+            acc
         } else {
-            egui::Color32::from_rgb(30, 41, 59)
+            egui::Color32::from_rgb(28, 37, 54)
         };
-        let btn = egui::Button::new(
-            egui::RichText::new(label)
-                .color(egui::Color32::WHITE)
-                .strong(),
-        )
-        .fill(fill)
-        .min_size(size);
-        let resp = ui.add(btn);
+        let border = if active {
+            egui::Color32::from_rgb(96, 165, 250)
+        } else if hovered {
+            egui::Color32::from_rgb(100, 116, 139)
+        } else {
+            egui::Color32::from_rgb(56, 70, 92)
+        };
+
+        let p = ui.painter();
+        p.rect(
+            rect,
+            8.0,
+            bg,
+            egui::Stroke::new(1.2_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        if sub.is_empty() {
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                primary,
+                egui::FontId::proportional(14.0),
+                egui::Color32::WHITE,
+            );
+        } else {
+            p.text(
+                egui::pos2(rect.center().x, rect.center().y - 6.0),
+                egui::Align2::CENTER_CENTER,
+                primary,
+                egui::FontId::proportional(15.0),
+                egui::Color32::WHITE,
+            );
+            p.text(
+                egui::pos2(rect.center().x, rect.center().y + 9.0),
+                egui::Align2::CENTER_CENTER,
+                sub,
+                egui::FontId::proportional(10.0),
+                egui::Color32::from_rgb(148, 163, 184),
+            );
+        }
+
         if resp.is_pointer_button_down_on() {
             if self.held_j2me_codes.insert(key_code) {
                 if let Some(vm) = &mut self.vm {
@@ -424,7 +531,6 @@ impl EmulatorApp {
                 }
             }
         } else if resp.clicked() {
-            // Ensure quick clicks deliver both press & release
             if let Some(vm) = &mut self.vm {
                 if self.held_j2me_codes.remove(&key_code) {
                     vm.enqueue_key_released(key_code);
@@ -440,6 +546,148 @@ impl EmulatorApp {
                 }
             }
         }
+    }
+
+    fn render_phone_keypad(&mut self, ui: &mut egui::Ui, keypad_w: f32) {
+        let gap = 6.0;
+
+        // Softkeys + 4-way D-Pad + T9 numeric keypad in a full-width 3-column phone grid
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgb(20, 28, 44))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 58, 80)))
+            .corner_radius(12.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                let inner_w = (keypad_w - 16.0).max(200.0);
+                let cell_w = (inner_w - gap * 2.0) / 3.0;
+                let soft_sz = egui::vec2(cell_w, 32.0);
+                let dpad_sz = egui::vec2(cell_w, 32.0);
+
+                egui::Grid::new("dpad_grid")
+                    .spacing(egui::vec2(gap, gap))
+                    .show(ui, |ui| {
+                        // Row 1: Left Softkey | UP | Right Softkey
+                        self.phone_key_button(
+                            ui,
+                            "SOFT 1",
+                            "",
+                            keypad::KEY_SOFT_LEFT,
+                            soft_sz,
+                            Some(egui::Color32::from_rgb(22, 62, 52)),
+                        );
+                        self.phone_key_button(
+                            ui,
+                            "UP",
+                            "",
+                            keypad::KEY_UP,
+                            dpad_sz,
+                            Some(egui::Color32::from_rgb(38, 49, 70)),
+                        );
+                        self.phone_key_button(
+                            ui,
+                            "SOFT 2",
+                            "",
+                            keypad::KEY_SOFT_RIGHT,
+                            soft_sz,
+                            Some(egui::Color32::from_rgb(76, 32, 42)),
+                        );
+                        ui.end_row();
+
+                        // Row 2: LEFT | OK | RIGHT
+                        self.phone_key_button(
+                            ui,
+                            "<",
+                            "",
+                            keypad::KEY_LEFT,
+                            dpad_sz,
+                            Some(egui::Color32::from_rgb(38, 49, 70)),
+                        );
+                        self.phone_key_button(
+                            ui,
+                            "OK",
+                            "",
+                            keypad::KEY_FIRE,
+                            dpad_sz,
+                            Some(egui::Color32::from_rgb(29, 78, 216)),
+                        );
+                        self.phone_key_button(
+                            ui,
+                            ">",
+                            "",
+                            keypad::KEY_RIGHT,
+                            dpad_sz,
+                            Some(egui::Color32::from_rgb(38, 49, 70)),
+                        );
+                        ui.end_row();
+
+                        // Row 3: CALL/MENU | DOWN | CLEAR
+                        self.phone_key_button(
+                            ui,
+                            "MENU",
+                            "",
+                            keypad::KEY_SOFT_LEFT,
+                            soft_sz,
+                            Some(egui::Color32::from_rgb(24, 34, 50)),
+                        );
+                        self.phone_key_button(
+                            ui,
+                            "DN",
+                            "",
+                            keypad::KEY_DOWN,
+                            dpad_sz,
+                            Some(egui::Color32::from_rgb(38, 49, 70)),
+                        );
+                        self.phone_key_button(
+                            ui,
+                            "CLR",
+                            "",
+                            keypad::KEY_CLEAR,
+                            soft_sz,
+                            Some(egui::Color32::from_rgb(24, 34, 50)),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Classic 3x4 T9 Numeric Phone Keypad Grid
+                let num_sz = egui::vec2(cell_w, 36.0);
+                let rows = [
+                    [
+                        ("1", ".,!", keypad::KEY_NUM1),
+                        ("2", "ABC", keypad::KEY_NUM2),
+                        ("3", "DEF", keypad::KEY_NUM3),
+                    ],
+                    [
+                        ("4", "GHI", keypad::KEY_NUM4),
+                        ("5", "JKL", keypad::KEY_NUM5),
+                        ("6", "MNO", keypad::KEY_NUM6),
+                    ],
+                    [
+                        ("7", "PQRS", keypad::KEY_NUM7),
+                        ("8", "TUV", keypad::KEY_NUM8),
+                        ("9", "WXYZ", keypad::KEY_NUM9),
+                    ],
+                    [
+                        ("*", "+", keypad::KEY_STAR),
+                        ("0", "SPACE", keypad::KEY_NUM0),
+                        ("#", "SHIFT", keypad::KEY_POUND),
+                    ],
+                ];
+
+                egui::Grid::new("t9_keypad_grid")
+                    .spacing(egui::vec2(gap, gap))
+                    .show(ui, |ui| {
+                        for row in rows {
+                            for (digit, letters, code) in row {
+                                self.phone_key_button(ui, digit, letters, code, num_sz, None);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
     }
 }
 
@@ -457,12 +705,10 @@ impl eframe::App for EmulatorApp {
         let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(file) = dropped.into_iter().next() {
             if let Some(path) = file.path {
-                self.custom_jar_input = path.display().to_string();
                 if let Some(parent) = path.parent() {
-                    self.scan_dir = parent.display().to_string();
-                    self.refresh_library();
+                    self.scan_dir = parent.to_path_buf();
                 }
-                self.launch_jar(path);
+                self.remember_and_launch(path);
             } else if let Some(bytes) = file.bytes {
                 self.launch_jar_bytes(file.name, &bytes);
             }
@@ -487,8 +733,7 @@ impl eframe::App for EmulatorApp {
                 let decoded = cleaned.strip_prefix("file://").unwrap_or(cleaned);
                 let p = PathBuf::from(decoded);
                 if p.is_file() {
-                    self.custom_jar_input = p.display().to_string();
-                    self.launch_jar(p);
+                    self.remember_and_launch(p);
                 }
             }
         }
@@ -502,7 +747,8 @@ impl eframe::App for EmulatorApp {
                 vm.tick(30_000);
             }
             if vm.midlet_destroyed {
-                self.status_msg = "MIDlet exited (notifyDestroyed). Click Restart or load another app.".into();
+                self.status_msg =
+                    "MIDlet exited (notifyDestroyed). Click Restart or pick another app.".into();
             }
         }
         self.update_lcd_texture(ctx);
@@ -516,8 +762,8 @@ impl eframe::App for EmulatorApp {
                 if ui.button("Open JAR...").clicked() {
                     self.open_file_picker(ctx);
                 }
-                if ui.button("File Browser").clicked() {
-                    self.browser_open = !self.browser_open;
+                if ui.button("File Browser...").clicked() {
+                    self.open_folder_picker(ctx);
                 }
 
                 let running = self.vm.is_some();
@@ -612,95 +858,101 @@ impl eframe::App for EmulatorApp {
             });
         });
 
-        // Left sidebar: App Library & JAR Loader
+        // Left sidebar: Clean Game & App Cards with real JAR Icons
         egui::SidePanel::left("library_panel")
-            .default_width(240.0)
+            .default_width(250.0)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.heading("Apps & Games");
-                ui.label("Pick a .jar/.jad file or drag & drop it here:");
-                ui.add_space(4.0);
-
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Open File...")
-                                    .color(egui::Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(egui::Color32::from_rgb(37, 99, 235)),
-                        )
-                        .clicked()
-                    {
-                        self.open_file_picker(ctx);
-                    }
-                    if ui.button("Folder...").clicked() {
-                        self.open_folder_picker(ctx);
-                    }
-                    if ui.button("Browse").clicked() {
-                        self.browser_open = true;
-                    }
-                });
-                ui.add_space(4.0);
-
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.custom_jar_input)
-                            .hint_text("Or paste path to .jar / .jad"),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        let p = PathBuf::from(self.custom_jar_input.trim());
-                        if !self.custom_jar_input.trim().is_empty() {
-                            self.launch_jar(p);
+                    ui.heading("Library");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Refresh").clicked() {
+                            self.refresh_library();
                         }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Load Path").clicked() && !self.custom_jar_input.trim().is_empty()
-                    {
-                        let p = PathBuf::from(self.custom_jar_input.trim());
-                        self.launch_jar(p);
-                    }
-                    if ui.button("Rescan").clicked() {
-                        self.refresh_library();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Dir:");
-                    if ui.text_edit_singleline(&mut self.scan_dir).lost_focus() {
-                        self.refresh_library();
-                    }
+                    });
                 });
                 ui.separator();
 
                 let entries = self.library.clone();
+                let mut to_launch: Option<PathBuf> = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if entries.is_empty() {
-                        ui.weak("No .jar/.jad files found in folder.");
+                        ui.weak("No .jar/.jad apps found.\nUse 'Open JAR...' or 'File Browser...' above.");
                     }
-                    for entry in entries {
+                    for entry in &entries {
                         let selected = self.loaded_jar_path.as_ref() == Some(&entry.path);
-                        egui::Frame::group(ui.style())
+                        let tex_id = self.ensure_icon_texture(ctx, entry);
+
+                        let frame = egui::Frame::group(ui.style())
                             .fill(if selected {
                                 egui::Color32::from_rgb(30, 58, 138)
                             } else {
                                 egui::Color32::from_rgb(24, 30, 44)
                             })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if selected {
+                                    egui::Color32::from_rgb(96, 165, 250)
+                                } else {
+                                    egui::Color32::from_rgb(45, 55, 72)
+                                },
+                            ))
+                            .corner_radius(8.0)
+                            .inner_margin(8.0);
+
+                        let resp = frame
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.strong(&entry.title);
-                                ui.small(
-                                    egui::RichText::new(&entry.midlet_class)
-                                        .color(egui::Color32::LIGHT_GRAY),
-                                );
-                                if ui.button("Launch").clicked() {
-                                    self.launch_jar(entry.path.clone());
-                                }
-                            });
-                        ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    // App icon (38x38) or monogram badge
+                                    let icon_sz = egui::vec2(38.0, 38.0);
+                                    if let Some(tid) = tex_id {
+                                        ui.add(
+                                            egui::Image::new((tid, icon_sz))
+                                                .corner_radius(6.0),
+                                        );
+                                    } else {
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(icon_sz, egui::Sense::hover());
+                                        let bg = badge_color(&entry.title);
+                                        ui.painter().rect_filled(rect, 6.0, bg);
+                                        let initials = app_initials(&entry.title);
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            initials,
+                                            egui::FontId::proportional(14.0),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.strong(&entry.title);
+                                        let subtitle = if !entry.vendor.is_empty() {
+                                            entry.vendor.as_str()
+                                        } else {
+                                            entry.midlet_class.as_str()
+                                        };
+                                        ui.small(
+                                            egui::RichText::new(subtitle)
+                                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    });
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+
+                        if resp.clicked() {
+                            to_launch = Some(entry.path.clone());
+                        }
+                        ui.add_space(5.0);
                     }
                 });
+                if let Some(p) = to_launch {
+                    self.launch_jar(p);
+                }
             });
 
         // Right sidebar: Live VM Inspector & Console
@@ -746,7 +998,8 @@ impl eframe::App for EmulatorApp {
                     ui.small("Arrows / WASD : D-Pad");
                     ui.small("Enter / Space / Z : Fire (OK)");
                     ui.small("Q / F1 : Left Softkey");
-                    ui.small("E / F2 / Backspace : Right Softkey");
+                    ui.small("E / F2 : Right Softkey");
+                    ui.small("Backspace / Del : Clear");
                     ui.small("0-9 : Phone Numpad");
                     ui.small("- : *   |   = or / : #");
                 });
@@ -759,23 +1012,27 @@ impl eframe::App for EmulatorApp {
             });
         });
 
-        // Center: Phone Bezel (LCD Screen + Virtual Phone Keypad)
+        // Center: Phone Bezel (LCD Screen + Authentic Grid Phone Keypad)
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::both().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     let lcd_w = self.screen_w as f32 * self.scale;
                     let lcd_h = self.screen_h as f32 * self.scale;
+                    let phone_inner_w = lcd_w.max(280.0);
 
                     // Phone casing frame
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(15, 23, 42))
-                        .stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(71, 85, 105)))
-                        .corner_radius(18.0)
+                        .stroke(egui::Stroke::new(
+                            2.0_f32,
+                            egui::Color32::from_rgb(71, 85, 105),
+                        ))
+                        .corner_radius(20.0)
                         .inner_margin(14.0)
                         .show(ui, |ui| {
-                            ui.set_max_width(lcd_w.max(260.0) + 12.0);
+                            ui.set_width(phone_inner_w);
                             ui.vertical_centered(|ui| {
-                                // Clean painted earpiece grille + brand label (no missing-glyph symbols)
+                                // Clean painted earpiece grille + brand label
                                 let (slot_rect, _) = ui.allocate_exact_size(
                                     egui::vec2(56.0, 5.0),
                                     egui::Sense::hover(),
@@ -806,13 +1063,15 @@ impl eframe::App for EmulatorApp {
                                             if !self.pointer_down {
                                                 self.pointer_down = true;
                                                 if let Some(vm) = &mut self.vm {
-                                                    vm.event_queue
-                                                        .push_back(InputEvent::PointerPressed(lx, ly));
+                                                    vm.event_queue.push_back(
+                                                        InputEvent::PointerPressed(lx, ly),
+                                                    );
                                                 }
                                             } else if resp.dragged() {
                                                 if let Some(vm) = &mut self.vm {
-                                                    vm.event_queue
-                                                        .push_back(InputEvent::PointerDragged(lx, ly));
+                                                    vm.event_queue.push_back(
+                                                        InputEvent::PointerDragged(lx, ly),
+                                                    );
                                                 }
                                             }
                                         }
@@ -837,58 +1096,16 @@ impl eframe::App for EmulatorApp {
                                     ui.painter().text(
                                         rect.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        "Select a game from the left\nor drop a .jar file here",
-                                        egui::FontId::proportional(15.0),
+                                        "Pick a game from the Library,\nclick 'Open JAR...', or drop a .jar here",
+                                        egui::FontId::proportional(14.0),
                                         egui::Color32::from_rgb(148, 163, 184),
                                     );
                                 }
 
                                 ui.add_space(10.0);
 
-                                // Softkeys + D-Pad cluster
-                                let soft_sz = egui::vec2(64.0, 28.0);
-                                let dpad_sz = egui::vec2(48.0, 28.0);
-                                ui.horizontal(|ui| {
-                                    let pad = ((lcd_w - 220.0) * 0.5).max(0.0);
-                                    ui.add_space(pad);
-                                    self.keypad_button(ui, "SOFT 1", keypad::KEY_SOFT_LEFT, soft_sz);
-                                    ui.add_space(16.0);
-                                    self.keypad_button(ui, "UP", keypad::KEY_UP, dpad_sz);
-                                    ui.add_space(16.0);
-                                    self.keypad_button(ui, "SOFT 2", keypad::KEY_SOFT_RIGHT, soft_sz);
-                                });
-                                ui.horizontal(|ui| {
-                                    let pad = ((lcd_w - 160.0) * 0.5).max(0.0);
-                                    ui.add_space(pad);
-                                    self.keypad_button(ui, "<", keypad::KEY_LEFT, dpad_sz);
-                                    self.keypad_button(ui, "OK", keypad::KEY_FIRE, dpad_sz);
-                                    self.keypad_button(ui, ">", keypad::KEY_RIGHT, dpad_sz);
-                                });
-                                ui.horizontal(|ui| {
-                                    let pad = ((lcd_w - 50.0) * 0.5).max(0.0);
-                                    ui.add_space(pad);
-                                    self.keypad_button(ui, "DN", keypad::KEY_DOWN, dpad_sz);
-                                });
-
-                                ui.add_space(6.0);
-
-                                // 3x4 Numeric Keypad
-                                let num_sz = egui::vec2(64.0, 28.0);
-                                let rows = [
-                                    [("1", keypad::KEY_NUM1), ("2 abc", keypad::KEY_NUM2), ("3 def", keypad::KEY_NUM3)],
-                                    [("4 ghi", keypad::KEY_NUM4), ("5 jkl", keypad::KEY_NUM5), ("6 mno", keypad::KEY_NUM6)],
-                                    [("7 pqrs", keypad::KEY_NUM7), ("8 tuv", keypad::KEY_NUM8), ("9 wxyz", keypad::KEY_NUM9)],
-                                    [("*", keypad::KEY_STAR), ("0 _", keypad::KEY_NUM0), ("#", keypad::KEY_POUND)],
-                                ];
-                                for row in rows {
-                                    ui.horizontal(|ui| {
-                                        let pad = ((lcd_w - 208.0) * 0.5).max(0.0);
-                                        ui.add_space(pad);
-                                        for (lbl, code) in row {
-                                            self.keypad_button(ui, lbl, code, num_sz);
-                                        }
-                                    });
-                                }
+                                // Authentic Phone Keypad Grid matching LCD width
+                                self.render_phone_keypad(ui, phone_inner_w);
                             });
                         });
                 });
@@ -923,9 +1140,6 @@ impl eframe::App for EmulatorApp {
             );
         }
 
-        // Optional built-in visual file browser modal (works on any OS/WM, picks JAR/JAD or any file)
-        self.render_file_browser_modal(ctx);
-
         // Request continuous repaint at ~60fps when running, or poll while native picker is open
         if self.vm.is_some() && !self.paused {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -935,139 +1149,67 @@ impl eframe::App for EmulatorApp {
     }
 }
 
-impl EmulatorApp {
-    fn render_file_browser_modal(&mut self, ctx: &egui::Context) {
-        if !self.browser_open {
-            return;
-        }
-        let mut open = self.browser_open;
-        let mut launch_target: Option<PathBuf> = None;
-
-        egui::Window::new("File Browser — Select JAR / JAD or File")
-            .open(&mut open)
-            .default_width(540.0)
-            .default_height(420.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                // Navigation shortcuts
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Up (..)").clicked() {
-                        if let Some(parent) = self.browser_dir.parent() {
-                            self.browser_dir = parent.to_path_buf();
-                            self.browser_selected = None;
-                        }
-                    }
-                    if ui.button("Examples").clicked() {
-                        let ex = PathBuf::from("examples");
-                        if ex.is_dir() {
-                            self.browser_dir = ex.canonicalize().unwrap_or(ex);
-                            self.browser_selected = None;
-                        }
-                    }
-                    if let Some(home) = std::env::var_os("HOME")
-                        .or_else(|| std::env::var_os("USERPROFILE"))
-                        .map(PathBuf::from)
-                    {
-                        if ui.button("Home").clicked() {
-                            self.browser_dir = home.clone();
-                            self.browser_selected = None;
-                        }
-                        let dl = home.join("Downloads");
-                        if dl.is_dir() && ui.button("Downloads").clicked() {
-                            self.browser_dir = dl;
-                            self.browser_selected = None;
-                        }
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut self.browser_jar_only, "Only .jar / .jad");
-                });
-
-                ui.monospace(self.browser_dir.display().to_string());
-                ui.separator();
-
-                let mut dirs = Vec::new();
-                let mut files = Vec::new();
-                if let Ok(rd) = std::fs::read_dir(&self.browser_dir) {
-                    for entry in rd.flatten() {
-                        let p = entry.path();
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if name.starts_with('.') {
-                            continue;
-                        }
-                        if p.is_dir() {
-                            dirs.push((name, p));
-                        } else {
-                            let is_j2me = p
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|e| e.eq_ignore_ascii_case("jar") || e.eq_ignore_ascii_case("jad"))
-                                .unwrap_or(false);
-                            if !self.browser_jar_only || is_j2me {
-                                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                                files.push((name, p, is_j2me, size));
-                            }
-                        }
-                    }
-                }
-                dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-                files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-
-                let mut next_dir: Option<PathBuf> = None;
-                egui::ScrollArea::vertical()
-                    .max_height(280.0)
-                    .show(ui, |ui| {
-                        for (name, p) in dirs {
-                            let resp = ui.selectable_label(false, format!("[DIR]  {name}/"));
-                            if resp.clicked() || resp.double_clicked() {
-                                next_dir = Some(p);
-                            }
-                        }
-                        for (name, p, is_j2me, size) in files {
-                            let selected = self.browser_selected.as_ref() == Some(&p);
-                            let tag = if is_j2me { "[JAR]" } else { "[FILE]" };
-                            let kb = (size + 1023) / 1024;
-                            let label = format!("{tag}  {name}  ({kb} KB)");
-                            let resp = ui.selectable_label(selected, label);
-                            if resp.clicked() {
-                                self.browser_selected = Some(p.clone());
-                            }
-                            if resp.double_clicked() {
-                                launch_target = Some(p);
-                            }
-                        }
-                    });
-                if let Some(nd) = next_dir {
-                    self.browser_dir = nd;
-                    self.browser_selected = None;
-                }
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let can_open = self.browser_selected.is_some();
-                    if ui
-                        .add_enabled(can_open, egui::Button::new("Open Selected File"))
-                        .clicked()
-                    {
-                        launch_target = self.browser_selected.clone();
-                    }
-                    if ui.button("Use Current Folder in Library").clicked() {
-                        self.scan_dir = self.browser_dir.display().to_string();
-                        self.refresh_library();
-                    }
-                });
-            });
-
-        self.browser_open = open;
-        if let Some(target) = launch_target {
-            self.browser_open = false;
-            self.custom_jar_input = target.display().to_string();
-            if let Some(parent) = target.parent() {
-                self.scan_dir = parent.display().to_string();
-                self.refresh_library();
-            }
-            self.launch_jar(target);
+/// Extracts and decodes the app icon PNG/JPEG/GIF from a JAR package's manifest (`MIDlet-1` or `MIDlet-Icon`).
+fn extract_jar_icon(pkg: &JarPackage) -> Option<(usize, usize, Vec<u8>)> {
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(first) = pkg.midlets.first() {
+        if !first.icon.is_empty() {
+            candidates.push(first.icon.as_str());
         }
     }
+    if let Some(icon) = pkg.manifest.get("MIDlet-Icon") {
+        if !icon.is_empty() {
+            candidates.push(icon.as_str());
+        }
+    }
+    candidates.extend_from_slice(&["icon.png", "i.png", "Icon.png", "icons/icon.png"]);
+
+    for path in candidates {
+        if let Some(bytes) = pkg.get_resource(path) {
+            if let Ok(surf) = Surface::from_encoded_bytes(bytes) {
+                let mut rgba = Vec::with_capacity(surf.width * surf.height * 4);
+                for &argb in &surf.pixels {
+                    rgba.push(((argb >> 16) & 0xFF) as u8);
+                    rgba.push(((argb >> 8) & 0xFF) as u8);
+                    rgba.push((argb & 0xFF) as u8);
+                    rgba.push(((argb >> 24) & 0xFF) as u8);
+                }
+                return Some((surf.width, surf.height, rgba));
+            }
+        }
+    }
+    None
+}
+
+fn app_initials(title: &str) -> String {
+    let words: Vec<&str> = title.split_whitespace().collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or('J');
+        let b = words[1].chars().next().unwrap_or('2');
+        format!("{}{}", a.to_ascii_uppercase(), b.to_ascii_uppercase())
+    } else {
+        title
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(2)
+            .collect::<String>()
+            .to_ascii_uppercase()
+    }
+}
+
+fn badge_color(title: &str) -> egui::Color32 {
+    let hash = title
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    let palette = [
+        egui::Color32::from_rgb(37, 99, 235),
+        egui::Color32::from_rgb(22, 163, 74),
+        egui::Color32::from_rgb(147, 51, 234),
+        egui::Color32::from_rgb(217, 119, 6),
+        egui::Color32::from_rgb(225, 29, 72),
+        egui::Color32::from_rgb(13, 148, 136),
+    ];
+    palette[(hash as usize) % palette.len()]
 }
 
 /// Runs an `rfd::AsyncFileDialog` future inside a local Tokio runtime so XDG Desktop Portal
