@@ -1,5 +1,7 @@
 # How It Works
 
+![RustJ2ME Architecture](architecture.svg)
+
 RustJ2ME is split into small, focused Rust modules under `src/`.
 
 ## Module Overview
