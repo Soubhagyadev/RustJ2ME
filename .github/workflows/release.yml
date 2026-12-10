@@ -1,0 +1,202 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $dir = "RustJ2ME-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "$dir/examples" | Out-Null
+          Copy-Item "target/release/j2me-rust.exe" "$dir/RustJ2ME.exe"
+          Copy-Item "examples/*.jar" "$dir/examples/"
+          Copy-Item "README.md", "LICENSE" "$dir/"
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: RustJ2ME-*-windows-x86_64.zip
+
+  build-macos:
+    name: Build macOS Latest (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package macOS tarball
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          DIR="RustJ2ME-${TAG}-macos-latest-arm64"
+          mkdir -p "${DIR}/examples"
+          cp target/release/j2me-rust "${DIR}/j2me-rust"
+          chmod +x "${DIR}/j2me-rust"
+          cp examples/*.jar "${DIR}/examples/"
+          cp README.md LICENSE "${DIR}/"
+          tar -czf "${DIR}.tar.gz" "${DIR}"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: RustJ2ME-*-macos-latest-arm64.tar.gz
+
+  build-fedora:
+    name: Build Fedora Linux (x86_64 + RPM)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y \
+            git curl tar gzip rpm-build gcc gcc-c++ pkg-config \
+            mesa-libGL-devel libX11-devel libXcursor-devel libXi-devel \
+            libXrandr-devel libXinerama-devel wayland-devel libxkbcommon-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Fedora tarball and RPM
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          DIR="RustJ2ME-${TAG}-fedora-x86_64"
+          mkdir -p "${DIR}/examples"
+          cp target/release/j2me-rust "${DIR}/j2me-rust"
+          chmod +x "${DIR}/j2me-rust"
+          cp examples/*.jar "${DIR}/examples/"
+          cp README.md LICENSE "${DIR}/"
+          tar -czf "${DIR}.tar.gz" "${DIR}"
+
+          # Build Fedora RPM package
+          mkdir -p ~/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cp target/release/j2me-rust ~/rpmbuild/SOURCES/j2me-rust
+          cp examples/*.jar ~/rpmbuild/SOURCES/
+          cat <<EOF | sed 's/^          //' > ~/rpmbuild/SPECS/rustj2me.spec
+          %define debug_package %{nil}
+          Name:           rustj2me
+          Version:        ${VER}
+          Release:        1%{?dist}
+          Summary:        J2ME (CLDC 1.1 / MIDP 2.0 / M3G 3D / MMAPI) emulator in Rust
+          License:        MIT
+          URL:            https://github.com/Soubhagyadev/RustJ2ME
+
+          %description
+          A from-scratch J2ME emulator written in Rust with a custom JVM, Mark-and-Sweep GC,
+          2D/3D (M3G) software rasterizers, MIDI/WAV/Tone audio synth, and desktop GUI.
+
+          %install
+          install -Dm755 %{_sourcedir}/j2me-rust %{buildroot}%{_bindir}/j2me-rust
+          mkdir -p %{buildroot}%{_datadir}/rustj2me/examples
+          cp %{_sourcedir}/*.jar %{buildroot}%{_datadir}/rustj2me/examples/
+
+          %files
+          %{_bindir}/j2me-rust
+          %{_datadir}/rustj2me/examples/*.jar
+          EOF
+          rpmbuild -bb --define "_topdir $HOME/rpmbuild" ~/rpmbuild/SPECS/rustj2me.spec
+          cp ~/rpmbuild/RPMS/x86_64/*.rpm "./RustJ2ME-${TAG}-fedora-x86_64.rpm"
+
+      - name: Upload Fedora artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-fedora
+          path: |
+            RustJ2ME-*-fedora-x86_64.tar.gz
+            RustJ2ME-*-fedora-x86_64.rpm
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-fedora]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release via GitHub CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          NOTES=$(cat <<'EOF' | sed 's/^          //'
+          ## RustJ2ME Release
+
+          Cross-platform binaries for **Windows (x86_64)**, **Fedora Linux (x86_64 `.rpm` & `.tar.gz`)**, and **macOS Latest (Apple Silicon `arm64`)**.
+
+          ### Highlights
+          - Custom JVM bytecode interpreter (~200 opcodes) with Mark-and-Sweep GC & cooperative green threads
+          - CLDC 1.1, MIDP 2.0, Nokia UI, JSR-184 M3G 3D rasterizer, Mascot Capsule Micro3D v3, JSR-75 FileConnection, and vendor extensions
+          - Pure-Rust MIDI, WAV, and Tone audio synthesizer
+          - Interactive desktop phone GUI with virtual keypad, keyboard controls, native file/folder picker, drag-and-drop, and JAR app icons
+          - Bundled playable sample MIDlets (`snake.jar`, `cube3d.jar`, `gamedemo.jar`, `menuapp.jar`)
+          EOF
+          )
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "${TAG}" dist/* \
+              --title "RustJ2ME ${TAG}" \
+              --notes "${NOTES}" \
+              --repo "${{ github.repository }}"
+          fi

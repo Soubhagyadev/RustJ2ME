@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -287,17 +288,15 @@ impl EmulatorApp {
         let ctx_clone = ctx.clone();
         self.picker_rx = Some(rx);
         self.status_msg = "Opening system file picker...".into();
-        std::thread::spawn(move || {
-            let chosen = run_async_dialog(async move {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Open J2ME JAR / JAD File")
-                    .add_filter("J2ME Games & Apps", &["jar", "jad", "JAR", "JAD"])
-                    .add_filter("All Files", &["*"]);
-                if start_dir.is_dir() {
-                    dialog = dialog.set_directory(&start_dir);
-                }
-                dialog.pick_file().await.map(|h| h.path().to_path_buf())
-            });
+        spawn_async_dialog(async move {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("Open J2ME JAR / JAD File")
+                .add_filter("J2ME Games & Apps", &["jar", "jad", "JAR", "JAD"])
+                .add_filter("All Files", &["*"]);
+            if start_dir.is_dir() {
+                dialog = dialog.set_directory(&start_dir);
+            }
+            let chosen = dialog.pick_file().await.map(|h| h.path().to_path_buf());
             let _ = tx.send(PickerResult::File(chosen));
             ctx_clone.request_repaint();
         });
@@ -312,15 +311,13 @@ impl EmulatorApp {
         let ctx_clone = ctx.clone();
         self.picker_rx = Some(rx);
         self.status_msg = "Opening system folder browser...".into();
-        std::thread::spawn(move || {
-            let chosen = run_async_dialog(async move {
-                let mut dialog =
-                    rfd::AsyncFileDialog::new().set_title("Select Folder with J2ME Games");
-                if start_dir.is_dir() {
-                    dialog = dialog.set_directory(&start_dir);
-                }
-                dialog.pick_folder().await.map(|h| h.path().to_path_buf())
-            });
+        spawn_async_dialog(async move {
+            let mut dialog =
+                rfd::AsyncFileDialog::new().set_title("Select Folder with J2ME Games");
+            if start_dir.is_dir() {
+                dialog = dialog.set_directory(&start_dir);
+            }
+            let chosen = dialog.pick_folder().await.map(|h| h.path().to_path_buf());
             let _ = tx.send(PickerResult::Folder(chosen));
             ctx_clone.request_repaint();
         });
@@ -1178,20 +1175,22 @@ fn app_initials(title: &str) -> String {
     }
 }
 
-/// Runs an `rfd::AsyncFileDialog` future inside a local Tokio runtime so XDG Desktop Portal
-/// (`zbus` / `ashpd`) on Linux, Win32 `IFileDialog` on Windows, and Cocoa `NSOpenPanel` on macOS
-/// all execute cleanly without panicking from a missing Tokio reactor.
-fn run_async_dialog<F, T>(fut: F) -> Option<T>
+/// Runs an `rfd::AsyncFileDialog` future on a single persistent Tokio runtime so that
+/// XDG Desktop Portal (`zbus` / `ashpd`) D-Bus connections stay alive across repeated
+/// Open JAR / File Browser calls on Linux, and Win32 / macOS dialogs work cleanly too.
+fn spawn_async_dialog<F>(fut: F)
 where
-    F: std::future::Future<Output = Option<T>>,
+    F: std::future::Future<Output = ()> + Send + 'static,
 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let rt = tokio::runtime::Builder::new_current_thread()
+    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    let rt = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
-            .ok()?;
-        rt.block_on(fut)
-    }))
-    .ok()
-    .flatten()
+            .ok()
+    });
+    if let Some(rt) = rt {
+        rt.spawn(fut);
+    }
 }
